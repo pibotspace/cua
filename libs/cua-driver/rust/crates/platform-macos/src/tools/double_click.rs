@@ -196,6 +196,7 @@ impl Tool for DoubleClickTool {
             return match result {
                 Ok(Ok(msg)) => ToolResult::text(format!("{msg}{}", changes.result_suffix())),
                 Ok(Err(e)) => super::element_disabled_error(pid, wid, &e, foreground)
+                    .or_else(|| super::click::outcome_unknown_result(&e))
                     .unwrap_or_else(|| ToolResult::error(format!("double_click failed: {e}"))),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -279,6 +280,10 @@ fn ax_double_click(
         if !foreground {
             anyhow::bail!(
                 "AXOpen returned {err} for element [{idx}]; background delivery will not \
+            let error = super::click::action_error("AXOpen", err);
+            if super::click::outcome_unknown_result(&error).is_some() {
+                return Err(error);
+            }
                  improvise a pointer fallback after choosing the semantic route"
             );
         }

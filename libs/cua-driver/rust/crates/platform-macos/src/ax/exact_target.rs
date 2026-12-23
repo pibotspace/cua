@@ -479,7 +479,8 @@ fn resolve_owning_window<E>(
     }
 }
 
-/// Whether an attached sheet blocks `element` from input.
+/// The attached sheet that blocks `element` from input, `Some(None)` when
+/// none does.
 ///
 /// Element ownership maps a sheet's controls to the window it is attached to
 /// (issue #4392), so a token taken from that window before a sheet opened
@@ -494,8 +495,8 @@ fn resolve_owning_window<E>(
 /// # Safety
 ///
 /// `element` must be a valid `AXUIElementRef` for the duration of the call.
-pub unsafe fn element_blocked_by_sheet(element: AXUIElementRef) -> Option<bool> {
-    blocked_by_sheet(
+pub unsafe fn sheet_over_element(element: AXUIElementRef) -> Option<Option<RetainedElement>> {
+    sheet_over(
         RetainedElement::retain(element as usize),
         role_of,
         parent_of,
@@ -520,16 +521,16 @@ pub unsafe fn element_blocked_by_sheet(element: AXUIElementRef) -> Option<bool> 
     )
 }
 
-/// The ancestry walk behind [`element_blocked_by_sheet`], over any element
+/// The ancestry walk behind [`sheet_over_element`], over any element
 /// type so tests can drive it with a fake tree.
-fn blocked_by_sheet<E>(
+fn sheet_over<E>(
     start: E,
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
     absent: impl Fn(&E, &str) -> bool,
     children: impl Fn(&E) -> Option<Vec<E>>,
     same: impl Fn(&E, &E) -> bool,
-) -> Option<bool> {
+) -> Option<Option<E>> {
     let mut ancestry = vec![start];
     for _ in 0..MAX_ANCESTRY_DEPTH {
         let current = ancestry.last()?;
@@ -537,17 +538,17 @@ fn blocked_by_sheet<E>(
         if matches!(current_role.as_str(), "AXWindow" | "AXSheet") {
             for child in children(current)? {
                 if role(&child)? == "AXSheet" && !ancestry.iter().any(|a| same(a, &child)) {
-                    return Some(true);
+                    return Some(Some(child));
                 }
             }
         }
         if matches!(current_role.as_str(), "AXWindow" | "AXApplication") {
-            return Some(false);
+            return Some(None);
         }
         let Some(next) = parent(current) else {
             // A context or Catalyst menu has no parent and draws above every
             // window, so no sheet can cover it.
-            return (current_role == "AXMenu" && absent(current, "AXParent")).then_some(false);
+            return (current_role == "AXMenu" && absent(current, "AXParent")).then_some(None);
         };
         if ancestry.iter().any(|a| same(a, &next)) {
             return None;
@@ -1052,7 +1053,7 @@ mod tests {
         start: usize,
         parent_absent: impl Fn(&usize) -> bool,
     ) -> Option<bool> {
-        super::blocked_by_sheet(
+        super::sheet_over(
             start,
             |&i| (tree[i].0 != "?").then(|| tree[i].0.to_owned()),
             |&i| tree[i].1,
@@ -1060,6 +1061,7 @@ mod tests {
             |&i| Some((0..tree.len()).filter(|&c| tree[c].1 == Some(i)).collect()),
             |a, b| a == b,
         )
+        .map(|sheet| sheet.is_some())
     }
 
     #[test]

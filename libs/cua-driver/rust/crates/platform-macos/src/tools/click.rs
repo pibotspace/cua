@@ -69,14 +69,29 @@ fn middle_click_result(pid: i32, idx: usize, delivery: MiddleClickDelivery) -> T
     }))
 }
 
-#[derive(Debug)]
-struct SheetBlockedTarget;
-impl std::fmt::Display for SheetBlockedTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("An attached sheet blocks this element, or its ancestry could not be read. Call get_window_state and target the sheet.")
-    }
+/// Why a control is not proven free of an attached sheet.
+#[derive(Debug, thiserror::Error)]
+enum SheetBlockedTarget {
+    #[error(
+        "An attached sheet covers this control, so nothing was sent. Reading the control again does \
+         not help: answer the sheet first{}.", sheet_name(.window_id, .title)
+    )]
+    Sheet {
+        window_id: Option<u32>,
+        title: Option<String>,
+    },
+    #[error(
+        "Whether an attached sheet covers this control could not be read. Call get_window_state \
+         and use a fresh token."
+    )]
+    Unread,
 }
-impl std::error::Error for SheetBlockedTarget {}
+
+fn sheet_name(window_id: &Option<u32>, title: &Option<String>) -> String {
+    let title = title.as_ref().map(|title| format!(" \"{title}\""));
+    let window = window_id.map(|id| format!(" (window_id {id})"));
+    [title, window].into_iter().flatten().collect()
+}
 
 fn ensure_sheet_target(element: &crate::ax::snapshot::RetainedElement) -> anyhow::Result<()> {
     // SAFETY: a RetainedElement holds a +1 reference on a live element.
@@ -86,10 +101,18 @@ fn ensure_sheet_target(element: &crate::ax::snapshot::RetainedElement) -> anyhow
 /// # Safety
 /// `element` must be a live AXUIElementRef.
 unsafe fn ensure_sheet_clear(element: AXUIElementRef) -> anyhow::Result<()> {
-    if crate::ax::exact_target::element_blocked_by_sheet(element) != Some(false) {
-        anyhow::bail!(SheetBlockedTarget);
+    match crate::ax::exact_target::sheet_over_element(element) {
+        Some(None) => Ok(()),
+        Some(Some(sheet)) => {
+            let sheet = sheet.as_ptr() as AXUIElementRef;
+            Err(SheetBlockedTarget::Sheet {
+                window_id: crate::ax::exact_target::owning_window_id(sheet).map(|id| id.own),
+                title: copy_string_attr(sheet, "AXTitle").filter(|title| !title.is_empty()),
+            }
+            .into())
+        }
+        None => Err(SheetBlockedTarget::Unread.into()),
     }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -108,11 +131,64 @@ fn ensure_observed_identity(element: &crate::ax::snapshot::RetainedElement) -> a
     Ok(())
 }
 
-fn sheet_refusal() -> ToolResult {
-    let message = SheetBlockedTarget.to_string();
-    ToolResult::error(&message).with_structured(serde_json::json!({
-        "status": "refused", "refusal": { "code": "stale_element_token", "message": message }
-    }))
+/// The refusal when `error` is a [`SheetBlockedTarget`]. Only an unread
+/// answer is worth a fresh token; a sheet stays until it is answered.
+fn sheet_refusal(error: &anyhow::Error) -> Option<ToolResult> {
+    let blocked = error.downcast_ref::<SheetBlockedTarget>()?;
+    let message = blocked.to_string();
+    let code = match blocked {
+        SheetBlockedTarget::Sheet { .. } => "blocked_by_sheet",
+        SheetBlockedTarget::Unread => "stale_element_token",
+    };
+    let mut structured = serde_json::json!({
+        "status": "refused", "refusal": { "code": code, "message": message }
+    });
+    if let SheetBlockedTarget::Sheet { window_id, title } = blocked {
+        structured["sheet"] = serde_json::json!({ "window_id": window_id, "title": title });
+    }
+    Some(ToolResult::error(&message).with_structured(structured))
+}
+
+/// The app returned an error for an action it may have carried out, so
+/// nobody knows whether it happened.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the app returned AX error {error} for {action}, but apps also return it after doing what was \
+     asked, so whether it happened is unknown. Read the window before repeating it"
+)]
+pub(super) struct ActionOutcomeUnknown {
+    action: String,
+    error: crate::ax::bindings::AXError,
+}
+
+/// The error for an action that returned `error`; see
+/// [`press_error_may_have_acted`].
+pub(super) fn action_error(action: &str, error: crate::ax::bindings::AXError) -> anyhow::Error {
+    if press_error_may_have_acted(error) {
+        ActionOutcomeUnknown {
+            action: action.to_owned(),
+            error,
+        }
+        .into()
+    } else {
+        anyhow::anyhow!("AXUIElementPerformAction({action}) returned {error}")
+    }
+}
+
+pub(super) fn outcome_unknown_result(error: &anyhow::Error) -> Option<ToolResult> {
+    let unknown = error.downcast_ref::<ActionOutcomeUnknown>()?;
+    let message = unknown.to_string();
+    Some(
+        ToolResult::error(format!("AX action unconfirmed: {message}.")).with_structured(
+            serde_json::json!({
+                "code": "delivery_failed",
+                "effect": "unverifiable",
+                "path": "ax",
+                "verified": false,
+                "message": message,
+            }),
+        ),
+    )
 }
 
 fn identity_refusal() -> ToolResult {
@@ -1144,12 +1220,11 @@ impl ClickTool {
             }
 
             let sheet_guard = element_guard.clone();
-            let admitted =
-                tokio::task::spawn_blocking(move || ensure_sheet_target(&sheet_guard).is_ok())
-                    .await
-                    .unwrap_or(false);
-            if !admitted {
-                return sheet_refusal();
+            let admitted = tokio::task::spawn_blocking(move || ensure_sheet_target(&sheet_guard))
+                .await
+                .unwrap_or_else(|_| Err(SheetBlockedTarget::Unread.into()));
+            if let Err(e) = admitted {
+                return sheet_refusal(&e).unwrap_or_else(|| ToolResult::error(e.to_string()));
             }
 
             if let Some(others) = also_select {
@@ -1173,10 +1248,7 @@ impl ClickTool {
                 .await;
                 return match outcome {
                     Ok(Ok(outcome)) => set_selection_result(pid, wid, &outcome),
-                    Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => {
-                        sheet_refusal()
-                    }
-                    Ok(Err(_)) => identity_refusal(),
+                    Ok(Err(e)) => sheet_refusal(&e).unwrap_or_else(identity_refusal),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1344,13 +1416,11 @@ impl ClickTool {
                 .await;
                 return match result {
                     Ok(Ok(delivery)) => middle_click_result(pid, idx, delivery),
-                    Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => {
-                        sheet_refusal()
-                    }
                     Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => {
                         identity_refusal()
                     }
                     Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                        .or_else(|| sheet_refusal(&e))
                         .or_else(|| super::element_disabled_error(pid, wid, &e, foreground))
                         .unwrap_or_else(|| ToolResult::error(format!("Middle-click failed: {e}"))),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1590,7 +1660,6 @@ impl ClickTool {
                     }
                     ToolResult::text(msg).with_structured(structured)
                 }
-                Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => sheet_refusal(),
                 Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => {
                     identity_refusal()
                 }
@@ -1599,6 +1668,8 @@ impl ClickTool {
                         super::element_disabled_result(pid, wid, disabled, foreground)
                     }
                     None => crate::security_prompt::tool_result(&e)
+                        .or_else(|| sheet_refusal(&e))
+                        .or_else(|| outcome_unknown_result(&e))
                         .unwrap_or_else(|| ToolResult::error(format!("AX action failed: {e}"))),
                 },
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -2799,7 +2870,7 @@ fn perform_ax_click(
                     )));
             }
         }
-        anyhow::bail!("AXUIElementPerformAction({ax_action}) returned {err}");
+        return Err(action_error(ax_action, err));
     }
 
     let mut summary = format!("✅ Performed {ax_action} on [{idx}] {role} \"{title}\".");
@@ -3477,6 +3548,44 @@ mod tests {
                     "findme",
                     || panic!("probed after {err}"),
                     || panic!("probed after {err}"),
+    #[test]
+    fn an_error_after_an_action_that_may_have_worked_is_reported_as_unknown() {
+        let result = super::outcome_unknown_result(&super::action_error("AXOpen", -25205))
+            .expect("an unknown outcome");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "delivery_failed");
+        assert_eq!(structured["effect"], "unverifiable");
+        // The request never reached the app: a plain failure.
+        let refused = super::action_error("AXOpen", -25202);
+        assert!(super::outcome_unknown_result(&refused).is_none());
+        assert!(refused.to_string().contains("-25202"));
+    }
+
+    #[test]
+    fn a_sheet_has_its_own_refusal_and_an_unread_one_asks_for_a_fresh_token() {
+        use super::SheetBlockedTarget;
+        let refusal = |blocked: SheetBlockedTarget| {
+            super::sheet_refusal(&blocked.into())
+                .and_then(|result| result.structured_content)
+                .unwrap()
+        };
+        let sheet = refusal(SheetBlockedTarget::Sheet {
+            window_id: Some(12),
+            title: Some("New Folder".into()),
+        });
+        assert_eq!(sheet["refusal"]["code"], "blocked_by_sheet");
+        assert_eq!(sheet["sheet"]["window_id"], 12);
+        let message = sheet["refusal"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("\"New Folder\" (window_id 12)"),
+            "{message}"
+        );
+        let unread = refusal(SheetBlockedTarget::Unread);
+        assert_eq!(unread["refusal"]["code"], "stale_element_token");
+        assert!(unread.get("sheet").is_none());
+    }
+
                     ms(30),
                     ms(1),
                 ),

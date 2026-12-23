@@ -311,6 +311,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["blocked_by_sheet"],
+        build: |c| {
+            RecoveryHint::new(
+                "A sheet covers that control, so nothing was sent. Read the window and answer the sheet \
+                 first; a fresh token for the control does not help while it is open.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
         codes: &["element_not_visible", "element_bounds_unavailable"],
         build: |c| {
             RecoveryHint::new(
