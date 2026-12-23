@@ -460,7 +460,9 @@ impl Tool for HotkeyTool {
                         })
                         .await
                         .unwrap_or(false);
-                    if let Some(result) = menu_route_result(menu_result, vcl, focused.as_deref()) {
+                    let menu_result = menu_route_result(menu_result, vcl, focused.as_deref());
+                    if let Some(result) = menu_result {
+                        log_route(ShortcutRoute::Menu, result.is_error != Some(true));
                         return result;
                     }
                 }
@@ -703,6 +705,12 @@ impl Tool for HotkeyTool {
         .await;
 
         let changes = super::finish_window_observation(snapshot).await;
+        let route = if fg {
+            ShortcutRoute::Foreground
+        } else {
+            ShortcutRoute::Keys
+        };
+        log_route(route, matches!(result, Ok(Ok(()))));
 
         match result {
             Ok(Err(error)) if error.is::<EditorClosed>() => super::background_refusal_result(
@@ -744,6 +752,19 @@ impl Tool for HotkeyTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+/// How a shortcut was sent.
+#[derive(Debug, Clone, Copy)]
+enum ShortcutRoute {
+    Menu,
+    Keys,
+    Foreground,
+}
+
+/// Note the way only, never the keys or the menu item.
+fn log_route(route: ShortcutRoute, sent: bool) {
+    tracing::debug!(?route, sent, "shortcut");
 }
 
 /// Keys may follow only a plain `background_unavailable`: not while a menu

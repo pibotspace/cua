@@ -839,11 +839,15 @@ unsafe fn invoke_path_in_background(
     let mut records_tried = false;
     // Menu windows on screen before this call opened any, once it does.
     let mut menus_before: Option<Vec<u32>> = None;
+    let started = std::time::Instant::now();
+    let mut preparation = PressPreparation::None;
+    // How long a disabled item was waited for before its menu was opened.
+    let mut enable_wait: Option<Duration> = None;
     let result = (|| {
         // Preserve enablement priming for an already-bound document. The
         // context check above prevents this from switching to a sibling after
         // resolving that sibling's menu; the check below revalidates dispatch.
-        let preparation = press_preparation(copy_bool_attr(target, "AXEnabled"), is_in_front(pid));
+        preparation = press_preparation(copy_bool_attr(target, "AXEnabled"), is_in_front(pid));
         if preparation != PressPreparation::None && !admission.is_cancelled() {
             // Path lookup is several AX round trips: confirm the window is
             // still the menu context before the records, so they never make
@@ -884,7 +888,9 @@ unsafe fn invoke_path_in_background(
             CFRelease(app as CFTypeRef);
             if prepared? {
                 primed = true;
+                let waiting = std::time::Instant::now();
                 wait_until_enabled(target);
+                enable_wait = (preparation == PressPreparation::Enable).then(|| waiting.elapsed());
             }
         }
         let enabled = copy_bool_attr(target, "AXEnabled") != Some(false);
@@ -940,6 +946,15 @@ unsafe fn invoke_path_in_background(
         })
     })();
     CFRelease(target as CFTypeRef);
+    // Never the item, the window or an error text: those hold the user's words.
+    tracing::debug!(
+        ?preparation,
+        enable_wait_ms = enable_wait.map(|wait| wait.as_millis() as u64),
+        menu_opened = menus_before.is_some(),
+        pressed = result.is_ok(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "background menu command"
+    );
     if let Some(before) = menus_before {
         // The press closes the menu; a disabled item or a failure leaves it
         // open on the user's screen.
@@ -1117,7 +1132,13 @@ unsafe fn press_in_opened_menus(
             std::thread::sleep(Duration::from_millis(80));
         }
         let item = resolve(path)?;
+        let waiting = std::time::Instant::now();
         wait_until_enabled(item);
+        tracing::debug!(
+            enable_wait_ms = waiting.elapsed().as_millis() as u64,
+            enabled = copy_bool_attr(item, "AXEnabled") != Some(false),
+            "menu opened for a background command"
+        );
         let pressed = (|| {
             if copy_bool_attr(item, "AXEnabled") == Some(false) {
                 return Ok(false);
