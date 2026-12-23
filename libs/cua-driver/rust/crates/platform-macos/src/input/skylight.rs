@@ -331,13 +331,16 @@ impl RecordPace {
 const KEY_RECORD_QUICK: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Longest wait for the report after a quick try; it came within 30 ms.
-const QUICK_REPORT: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const QUICK_REPORT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How often the app's focus is read after the records.
 const KEY_RECORD_POLL: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Read `reported` until it holds twice in a row, at most for `limit`.
-fn wait_reported(limit: std::time::Duration, reported: &mut impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_reported(
+    limit: std::time::Duration,
+    reported: &mut impl FnMut() -> bool,
+) -> bool {
     let deadline = std::time::Instant::now() + limit;
     let mut held = false;
     loop {

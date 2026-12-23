@@ -102,7 +102,8 @@ the refusal names the app's key window, when it can be read, as
 background bound to that window; use the foreground only for a command about
 the requested window's own document. The tool does not silently change
 documents to satisfy this check. An enabled item is pressed without opening its
-menu. An item the app disables only because it is inactive (TextEdit's Edit >
+menu, after the app was told the window is key and reported itself active; an
+app that does not is refused with `window_not_key` and nothing is pressed. An item the app disables only because it is inactive (TextEdit's Edit >
 Paste) is pressed after the app is told the window is key and the menu levels
 above the item are opened, so AppKit re-validates it; any menu left open is
 closed (the result says if it may still be open) and the app is told it is no

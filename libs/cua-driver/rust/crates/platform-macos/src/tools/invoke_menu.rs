@@ -798,6 +798,12 @@ fn add_key_window(result: &mut ToolResult, key: Option<u32>) {
 /// The opened menu is drawn on screen until the press closes it, so a menu
 /// only opens for an item that would otherwise be refused. `menu_left_open`
 /// is set when a menu this call opened could not be confirmed closed.
+///
+/// An enabled item is no proof that the press works: once a menu was opened,
+/// all its items stay enabled after the app was told it is inactive again,
+/// and AX still accepts the press, but the command finds no key window to act
+/// on. So the app is made active inside for an enabled item too, confirmed,
+/// or nothing is pressed.
 unsafe fn invoke_path_in_background(
     pid: i32,
     window_id: u32,
@@ -837,7 +843,8 @@ unsafe fn invoke_path_in_background(
         // Preserve enablement priming for an already-bound document. The
         // context check above prevents this from switching to a sibling after
         // resolving that sibling's menu; the check below revalidates dispatch.
-        if copy_bool_attr(target, "AXEnabled") == Some(false) && !admission.is_cancelled() {
+        let preparation = press_preparation(copy_bool_attr(target, "AXEnabled"), is_in_front(pid));
+        if preparation != PressPreparation::None && !admission.is_cancelled() {
             // Path lookup is several AX round trips: confirm the window is
             // still the menu context before the records, so they never make
             // a window key that the check below would then accept.
@@ -848,19 +855,34 @@ unsafe fn invoke_path_in_background(
                 ));
             }
             set_messaging_timeout(app);
-            let bound = require_live_menu_window(app, window_id);
+            let prepared = require_live_menu_window(app, window_id).and_then(|()| {
+                let mut records = |pace| {
+                    admission.admit(|| {
+                        records_tried = true;
+                        crate::input::skylight::post_window_key_records(pid, None, window_id, pace)
+                    })
+                };
+                if preparation == PressPreparation::Enable {
+                    return records(crate::input::skylight::RecordPace::Full);
+                }
+                let active = confirm_active(
+                    |pace| {
+                        if is_in_front(pid) {
+                            Ok(false)
+                        } else {
+                            records(pace)
+                        }
+                    },
+                    || copy_bool_attr(app, "AXFrontmost") == Some(true),
+                )?;
+                if active || is_in_front(pid) {
+                    Ok(true)
+                } else {
+                    Err(not_active_in_background(path))
+                }
+            });
             CFRelease(app as CFTypeRef);
-            bound?;
-            let posted = admission.admit(|| {
-                records_tried = true;
-                crate::input::skylight::post_window_key_records(
-                    pid,
-                    None,
-                    window_id,
-                    crate::input::skylight::RecordPace::Full,
-                )
-            })?;
-            if posted {
+            if prepared? {
                 primed = true;
                 wait_until_enabled(target);
             }
@@ -941,6 +963,56 @@ unsafe fn invoke_path_in_background(
     result
 }
 
+/// What a menu item's press needs first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressPreparation {
+    /// The app is in front: its own state counts.
+    None,
+    /// Disabled: make the window key, so the item can enable.
+    Enable,
+    /// Enabled, with the app in the background: make the app active inside, so
+    /// that the command finds the window it acts on.
+    Activate,
+}
+
+fn press_preparation(enabled: Option<bool>, in_front: bool) -> PressPreparation {
+    if enabled == Some(false) {
+        PressPreparation::Enable
+    } else if in_front {
+        PressPreparation::None
+    } else {
+        PressPreparation::Activate
+    }
+}
+
+/// Post the key-window records until the app itself reports that it is active,
+/// first at the quick pace, then once more in full. `Ok(false)` when it never
+/// does; the menu item must not be pressed then.
+fn confirm_active(
+    mut records: impl FnMut(crate::input::skylight::RecordPace) -> Result<bool, BackgroundPressError>,
+    mut active: impl FnMut() -> bool,
+) -> Result<bool, BackgroundPressError> {
+    use crate::input::skylight::{wait_reported, RecordPace, QUICK_REPORT};
+    for pace in [RecordPace::Quick, RecordPace::Full] {
+        if records(pace)? && wait_reported(QUICK_REPORT, &mut active) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refused as `window_not_key`, which `hotkey` never follows with key events.
+fn not_active_in_background(path: &[String]) -> BackgroundPressError {
+    BackgroundPressError::KeyNotConfirmed {
+        reason: format!(
+            "the app did not become ready for {} while in the background, so the menu item was \
+             not pressed and nothing was sent",
+            path.join(" > ")
+        ),
+        key: None,
+    }
+}
+
 fn disabled_in_background(path: &[String], is_save: bool) -> BackgroundPressError {
     BackgroundPressError::Disabled {
         message: format!(
@@ -976,11 +1048,15 @@ unsafe fn opens_menu(item: AXUIElementRef) -> bool {
     }
 }
 
+fn is_in_front(pid: i32) -> bool {
+    live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid)
+}
+
 /// Tell the app it is no longer active after this call posted key-window
 /// records to it, unless it has come to the front meanwhile: the record would
 /// then defocus the user's own front app.
 fn defocus_if_still_background(pid: i32, window_id: u32) {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) != Some(pid) {
+    if !is_in_front(pid) {
         crate::input::skylight::post_app_defocus_record(pid, window_id);
     }
 }
@@ -1722,6 +1798,86 @@ mod tests {
             cancelled.admit(|| 7),
             Err(BackgroundPressError::Other(message)) if message.contains("cancelled")
         ));
+    }
+
+    #[test]
+    fn an_enabled_item_of_a_background_app_is_prepared_before_its_press() {
+        // Select All opened the Edit menu, so Paste reads as enabled although
+        // the app is inactive again.
+        assert_eq!(
+            press_preparation(Some(true), false),
+            PressPreparation::Activate
+        );
+        assert_eq!(press_preparation(None, false), PressPreparation::Activate);
+        assert_eq!(press_preparation(Some(true), true), PressPreparation::None);
+        for in_front in [false, true] {
+            assert_eq!(
+                press_preparation(Some(false), in_front),
+                PressPreparation::Enable
+            );
+        }
+    }
+
+    #[test]
+    fn an_app_counts_as_active_only_when_it_says_so() {
+        use crate::input::skylight::RecordPace;
+        // It answers to the quick records.
+        let mut paces = Vec::new();
+        let active = confirm_active(
+            |pace| {
+                paces.push(pace);
+                Ok(true)
+            },
+            || true,
+        );
+        assert!(active.unwrap());
+        assert_eq!(paces, [RecordPace::Quick]);
+        // It answers only to the second pass.
+        let passes = std::cell::Cell::new(0);
+        let active = confirm_active(
+            |_| {
+                passes.set(passes.get() + 1);
+                Ok(true)
+            },
+            || passes.get() == 2,
+        );
+        assert!(active.unwrap());
+        // It never answers, or the records cannot be posted.
+        for posted in [true, false] {
+            let mut paces = Vec::new();
+            let active = confirm_active(
+                |pace| {
+                    paces.push(pace);
+                    Ok(posted)
+                },
+                || !posted,
+            );
+            assert!(!active.unwrap());
+            assert_eq!(paces, [RecordPace::Quick, RecordPace::Full]);
+        }
+        // A cancelled call posts nothing more.
+        let mut tries = 0;
+        let cancelled = confirm_active(
+            |_| {
+                tries += 1;
+                Err(BackgroundPressError::Other("cancelled".into()))
+            },
+            || true,
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn an_app_that_stays_inactive_is_refused_as_not_sent() {
+        let BackgroundPressError::KeyNotConfirmed { reason, key } =
+            not_active_in_background(&["Edit".into(), "Paste".into()])
+        else {
+            panic!("must be a key-window refusal");
+        };
+        assert!(reason.contains("Edit > Paste"), "{reason}");
+        assert!(reason.contains("nothing was sent"), "{reason}");
+        assert_eq!(key, None);
     }
 
     #[test]
