@@ -32,6 +32,7 @@ use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::CFRelease;
 
+use super::expected_value::{self, NotWritten};
 use super::ToolState;
 
 pub struct SetValueTool {
@@ -53,7 +54,9 @@ fn def() -> &'static ToolDef {
             \n\
             A LibreOffice Calc cell ignores AXValue writes, so set_value on a cell goes to it through the Name Box with keys posted to its window (Cmd+Shift+F5, the address, Return), types the value and Return (an empty value clears the cell), and reads the cell back into cell_value; the app stays in the background. On the Name Box itself the value is a cell address to go to. A value with Tab or Return is refused: one cell takes one entry.\n\
             \n\
-            A Finder file name cell (list or icon view, not being edited) is renamed through Finder's scripting interface with Finder left in the background, and the new name is read back from disk; the value is the full new name with its extension. macOS may prompt for Automation consent; with serve --no-automation-prompts, ungranted consent refuses with automation_consent_required. Finder's Get Info `Name` field is refused with `file_name_needs_rename`. For free-form text in web inputs use `type_text_chars`: WebKit ignores AXValue writes.".into(),
+            A Finder file name cell (list or icon view, not being edited) is renamed through Finder's scripting interface with Finder left in the background, and the new name is read back from disk; the value is the full new name with its extension. macOS may prompt for Automation consent; with serve --no-automation-prompts, ungranted consent refuses with automation_consent_required. Finder's Get Info `Name` field is refused with `file_name_needs_rename`. For free-form text in web inputs use `type_text_chars`: WebKit ignores AXValue writes.\n\
+            \n\
+            With `expected_value`, a text field or Calc cell is written only while it still holds that text, read right before the write; otherwise nothing is written.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["value"],
@@ -68,6 +71,10 @@ fn def() -> &'static ToolDef {
                 "value": {
                     "type": "string",
                     "description": "New value, coerced to the element's type."
+                },
+                "expected_value": {
+                    "type": "string",
+                    "description": "Write only if the field's text is exactly this right before the write. Else nothing is written: `expected_value_mismatch` when it differs, `expected_value_unreadable` when it cannot be read (password fields too), `expected_value_unsupported` on popups, sliders and file names."
                 }
             },
             "additionalProperties": false
@@ -92,6 +99,10 @@ impl Tool for SetValueTool {
             Err(e) => return e,
         };
         let value = match args.require_str("value") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let expected = match expected_value::from_args(&args) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -169,6 +180,9 @@ impl Tool for SetValueTool {
             Some(NameTarget::Refuse(reason)) => {
                 return file_name_needs_rename(pid, window_id, reason)
             }
+            Some(NameTarget::FinderItem(_)) if expected.is_some() => {
+                return NotWritten::Unsupported.result()
+            }
             Some(NameTarget::FinderItem(path)) => {
                 let new_name = value.clone();
                 let rename_path = path.clone();
@@ -199,6 +213,7 @@ impl Tool for SetValueTool {
                 element_guard,
                 target,
                 value,
+                expected,
             )
             .await;
         }
@@ -264,6 +279,7 @@ impl Tool for SetValueTool {
                         pid,
                         window_id,
                         &value,
+                        expected.as_deref(),
                         webkit_field,
                     )
                 })
@@ -317,7 +333,10 @@ impl Tool for SetValueTool {
                 }
                 ToolResult::text(msg).with_structured(structured)
             }
-            Ok(Err(e)) => ToolResult::error(format!("set_value failed: {e}")),
+            Ok(Err(e)) => match e.downcast_ref::<NotWritten>() {
+                Some(not_written) => not_written.result(),
+                None => ToolResult::error(format!("set_value failed: {e}")),
+            },
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
@@ -339,8 +358,13 @@ async fn calc_set_value(
     element_guard: crate::ax::snapshot::RetainedElement,
     target: super::calc_cell::CalcTarget,
     value: String,
+    expected: Option<String>,
 ) -> ToolResult {
     use super::calc_cell::CalcTarget;
+    if expected.is_some() && target == CalcTarget::NameBox {
+        return NotWritten::Unsupported.result();
+    }
+    let compared = expected.is_some();
     let (address, text) = match &target {
         CalcTarget::NameBox => match super::calc_cell::cell_address(&value) {
             Some(address) => (address, None),
@@ -382,7 +406,17 @@ async fn calc_set_value(
         "set_value.calc_cell",
         || async move {
             tokio::task::spawn_blocking(move || {
-                super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
+                // Before the first key, and again before the value: going to
+                // the cell takes a moment.
+                let unchanged = || match expected.as_deref() {
+                    Some(expected) => unsafe {
+                        let cell = element_guard.as_ptr() as AXUIElementRef;
+                        expected_value::check(cell, expected, true)
+                    },
+                    None => Ok(()),
+                };
+                unchanged()?;
+                super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref(), unchanged)?;
                 Ok::<_, anyhow::Error>(text.map(|text| unsafe {
                     super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
                 }))
@@ -394,6 +428,12 @@ async fn calc_set_value(
     let changes = super::finish_window_observation(snapshot).await;
     let shown = match result {
         Ok(Ok(shown)) => shown,
+        Ok(Err(error)) if error.is::<NotWritten>() => {
+            return error
+                .downcast_ref::<NotWritten>()
+                .expect("matched above")
+                .result()
+        }
         Ok(Err(error)) => {
             let message = format!(
                 "set_value on Calc {address} did not complete: {error}. Read the window before \
@@ -411,6 +451,15 @@ async fn calc_set_value(
     };
     let (verified, detail) = match (&target, &shown) {
         (CalcTarget::NameBox, _) => (true, format!("✅ Went to {address} through the Name Box.")),
+        // The caller that compares is not told what the cell holds instead.
+        (CalcTarget::Cell { .. }, Some(Some(shown))) if compared && *shown != value => (
+            false,
+            format!(
+                "📨 Typed the value into {address} [{element_index}] through the Name Box and \
+                 keys, but the cell reads something else. Calc may have changed the entry. Read \
+                 the cell before relying on it."
+            ),
+        ),
         (CalcTarget::Cell { .. }, Some(Some(shown))) => {
             super::calc_cell::cell_outcome(&address, element_index, &value, shown)
         }
@@ -428,7 +477,7 @@ async fn calc_set_value(
         "verified": verified,
         "effect": if verified { "confirmed" } else { "unverifiable" },
     });
-    if let Some(Some(shown)) = shown {
+    if let Some(Some(shown)) = shown.filter(|_| !compared) {
         structured["cell_value"] = serde_json::json!(shown);
     }
     changes.add_window_identity(&mut structured);
@@ -674,6 +723,7 @@ fn set_value_blocking(
     pid: i32,
     window_id: u32,
     value: &str,
+    expected: Option<&str>,
     webkit_field: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
@@ -681,6 +731,9 @@ fn set_value_blocking(
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
 
     if role == "AXPopUpButton" {
+        if expected.is_some() {
+            return Err(NotWritten::Unsupported.into());
+        }
         let element_title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
         // Menu-item selection, not an AXValue write — no read-back to report.
         select_popup_option(
@@ -708,11 +761,22 @@ fn set_value_blocking(
         // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
         // write with -25200 yet exposes a readable AXValue + increment/decrement
         // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
+        // A write that is compared first is a text write, and only one: a
+        // number that failed first would leave time between the two.
+        let numeric_target = match expected {
+            Some(_) => None,
+            None => value.trim().parse::<f64>().ok(),
+        };
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
-        let before = unsafe { copy_string_attr(element, "AXValue") };
+        let before = match expected {
+            Some(expected) => {
+                unsafe { expected_value::check(element, expected, false) }?;
+                Some(expected.to_owned())
+            }
+            None => unsafe { copy_string_attr(element, "AXValue") },
+        };
         let err = match numeric_target {
             Some(n) => {
                 let e = unsafe { set_number_attr(element, "AXValue", n) };
@@ -760,7 +824,16 @@ fn set_value_blocking(
             if webkit_field && !secure && write_not_applied(verified, changed) {
                 let focused =
                     unsafe { crate::ax::bindings::set_bool_attr_true(element, "AXFocused") };
-                if focused == kAXErrorSuccess
+                // The first write was ignored; the second one needs the same
+                // text to be there still.
+                let unchanged = expected.is_none_or(|expected| {
+                    unsafe { expected_value::check(element, expected, false) }.is_ok()
+                });
+                if !unchanged {
+                    after = unsafe { copy_string_attr(element, "AXValue") };
+                    (verified, changed) =
+                        classify_write(before.as_deref(), after.as_deref(), value, false);
+                } else if focused == kAXErrorSuccess
                     && unsafe { set_string_attr(element, "AXValue", value) } == kAXErrorSuccess
                 {
                     focused_retry = true;

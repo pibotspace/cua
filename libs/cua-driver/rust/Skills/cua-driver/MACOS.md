@@ -859,6 +859,42 @@ so a naive read-back "confirms" a value that isn't really there.
 The driver **detects Electron and refuses to trust that echo**: an
 AX-path `type_text` on an Electron app returns `effect:"unverifiable"` +
 `escalation:{target:"pixel",reason:"effect_unconfirmed"}`, **never** a
+### Known: native fields that ignore an accessibility write
+
+`set_value` writes a native text field through accessibility and types no
+keys. Such a write does not start or end editing, so a field bound to the
+app's own data can show the new text while the app keeps the old value. The
+read-back then looks right. Check the effect in the app, or type into the
+field and leave it with Tab.
+
+### Write only while the field is unchanged
+
+Pass `expected_value`, the text you last read, and `set_value` compares it
+with the field right before it writes. If the text differs, nothing is
+written and the call fails with `code:"expected_value_mismatch"`; if it
+cannot be read, with `expected_value_unreadable`. An unreadable field is
+never taken for an empty one, and a password field is never compared. The
+errors do not say what the field holds. Popups, sliders, file names and
+Calc's Name Box give `expected_value_unsupported`. A driver that has the
+argument lists `input.value.expected` in the `capabilities` of `set_value`.
+
+A small gap is left, because the app does not do the compare and the write
+as one step:
+
+- A key the app handles between the driver's read and its write is written
+  over. The write follows the read at once.
+- Text the app has not published to accessibility cannot be seen, such as an
+  entry the user is still typing into a Calc cell. Chromium pages are asked
+  to publish their pending changes first. Safari pages are not. In 200 tries
+  by another program on one text field in front, with a script adding a
+  character about every 60 ms, compare and write in one call wrote 57 times
+  and lost a character that arrived in between twice. This argument itself
+  has not been tested in Safari, nor has a Safari page in the background.
+- A Calc cell is typed into. It is compared before the first key and again
+  when the cell is selected, but not while the value itself is typed.
+- In a document window, `set_value` types a space and a backspace after the
+  write so the document is saved. The user's keys can fall between them.
+
 false `effect:"confirmed"`.
 (On Catalyst the AX value reads back unreadable, so it reports
 unverified too.) Bottom line: on these surfaces **do not trust the AX

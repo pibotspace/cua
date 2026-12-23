@@ -938,6 +938,8 @@ fn deprecated_name_note(old: &str, new: &str) -> String {
 ///   `input.pointer.move`, `input.pointer.button` (raw down/up)
 /// - `input.scroll.coordinates` (the live scroll schema accepts numeric x/y;
 ///   does not imply focus-free background delivery)
+/// - `input.value.expected` (the live `set_value` schema accepts
+///   `expected_value`: compare right before the write, else write nothing)
 /// - `input.keyboard.type`, `input.keyboard.hotkey`,
 ///   `input.keyboard.press`
 /// - `input.delivery_mode` (the live tool schema accepts the shared
@@ -1159,6 +1161,10 @@ pub fn advertised_capabilities_for(tool_name: &str, input_schema: &Value) -> Vec
         })
     {
         capabilities.push("input.scroll.coordinates".into());
+    }
+    if tool_name == "set_value" && input_schema["properties"]["expected_value"]["type"] == "string"
+    {
+        capabilities.push("input.value.expected".into());
     }
     capabilities
 }
@@ -8866,6 +8872,7 @@ mod capability_tests {
         "input.pointer.drag",
         "input.pointer.scroll",
         "input.scroll.coordinates",
+        "input.value.expected",
         "input.pointer.move",
         "input.pointer.button",
         // keyboard
@@ -9208,6 +9215,36 @@ mod capability_tests {
                 usize::from(expected),
                 "{name}: {}",
                 def.input_schema
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_set_value_that_takes_an_expected_value_advertises_it() {
+        for (name, properties, expected) in [
+            (
+                "set_value",
+                serde_json::json!({"expected_value": {"type": "string"}}),
+                true,
+            ),
+            (
+                "set_value",
+                serde_json::json!({"value": {"type": "string"}}),
+                false,
+            ),
+            (
+                "type_text",
+                serde_json::json!({"expected_value": {"type": "string"}}),
+                false,
+            ),
+        ] {
+            let schema = serde_json::json!({"type": "object", "properties": properties});
+            assert_eq!(
+                advertised_capabilities_for(name, &schema)
+                    .iter()
+                    .any(|capability| capability == "input.value.expected"),
+                expected,
+                "{name}: {schema}"
             );
         }
     }

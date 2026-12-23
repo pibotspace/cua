@@ -11,6 +11,7 @@ mod click;
 mod clipboard;
 mod double_click;
 mod drag;
+mod expected_value;
 mod get_window_state;
 mod hotkey;
 mod invoke_menu;

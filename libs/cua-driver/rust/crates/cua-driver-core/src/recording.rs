@@ -635,6 +635,26 @@ impl Redactions {
     }
 }
 
+/// `set_value`'s `expected_value` is text read from the user's field, not
+/// something the call typed, so a recording never keeps it, also in the steps
+/// of a batch. Returns whether there was any.
+fn redact_expected_values(arguments: &mut Value) -> bool {
+    match arguments {
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |hit, item| redact_expected_values(item) | hit),
+        Value::Object(map) => map.iter_mut().fold(false, |hit, (key, value)| {
+            if key == "expected_value" {
+                *value = Value::String(REDACTED.to_owned());
+                true
+            } else {
+                redact_expected_values(value) | hit
+            }
+        }),
+        _ => false,
+    }
+}
+
 /// Trusted identity of the call that may reserve a turn.
 ///
 /// `session` is the call's runtime session (its explicit `session` label, or
@@ -1611,7 +1631,8 @@ fn write_turn_with_after(
     // The result summary and action truth can echo typed text back, so the
     // whole file is scrubbed. `redacted` marks a turn whose arguments lost a
     // value, which replay cannot re-invoke as recorded.
-    let arguments_redacted = redactions.scrub_json(&mut payload["arguments"]);
+    let arguments_redacted = redact_expected_values(&mut payload["arguments"])
+        | redactions.scrub_json(&mut payload["arguments"]);
     redactions.scrub_json(&mut payload);
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);
@@ -3066,6 +3087,20 @@ mod tests {
         assert_eq!(app_state["children"][0]["title"], "[redacted]");
 
         turn_files_contain_no_secret(root.path(), &secrets);
+    }
+
+    #[test]
+    fn a_recording_never_keeps_an_expected_value() {
+        let mut arguments = serde_json::json!({"steps": [
+            {"tool": "set_value", "args": {"value": "new", "expected_value": "theirs"}}
+        ]});
+        assert!(redact_expected_values(&mut arguments));
+        let args = &arguments["steps"][0]["args"];
+        assert_eq!(args["expected_value"], REDACTED);
+        assert_eq!(args["value"], "new");
+        assert!(!redact_expected_values(
+            &mut serde_json::json!({"value": "new"})
+        ));
     }
 
     #[test]

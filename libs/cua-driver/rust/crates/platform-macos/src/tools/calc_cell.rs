@@ -135,8 +135,15 @@ fn focused_name_box(pid: i32) -> Option<AXUIElementRef> {
 
 /// Go to `address` through the Name Box, then type `text` into the cell and
 /// commit it with Return when given. Keys go to `pid`; the caller holds the
-/// window as the app's key window. Errors name the step that did not take.
-pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> anyhow::Result<()> {
+/// window as the app's key window. `unchanged` runs right before the value is
+/// typed, and its error stops the call there. Errors name the step that did
+/// not take.
+pub(super) fn go_to_and_type(
+    pid: i32,
+    address: &str,
+    text: Option<&str>,
+    unchanged: impl Fn() -> Result<(), super::expected_value::NotWritten>,
+) -> anyhow::Result<()> {
     use crate::input::keyboard::{hotkey, press_key, type_text_batched};
     hotkey(pid, "f5", &["cmd", "shift"])?;
     let mut name_box = None;
@@ -164,6 +171,7 @@ pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> any
             let shown = unsafe { copy_string_attr(name_box, "AXValue") }.unwrap_or_default();
             anyhow::bail!("the Name Box shows {shown:?} instead of {address} after Return");
         }
+        unchanged()?;
         match text {
             // Forward Delete clears the cell's contents without a dialog.
             Some("") => press_key(pid, "forward_delete", &[])?,
