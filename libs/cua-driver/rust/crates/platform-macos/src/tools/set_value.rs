@@ -780,25 +780,30 @@ fn set_value_blocking(
             None => unsafe { copy_string_attr(element, "AXValue") },
         };
         let mut timed_out = false;
+        let mut took = std::time::Duration::ZERO;
+        let mut write = |write: &dyn Fn() -> crate::ax::bindings::AXError| {
+            let err;
+            (err, took) = super::click::timed(write);
+            timed_out |= super::click::may_act_later(err, took);
+            err
+        };
         let err = match numeric_target {
             Some(n) => {
-                let e = unsafe { set_number_attr(element, "AXValue", n) };
-                timed_out = e == kAXErrorCannotComplete;
+                let e = write(&|| unsafe { set_number_attr(element, "AXValue", n) });
                 if e == kAXErrorSuccess {
                     e
                 } else {
-                    unsafe { set_string_attr(element, "AXValue", value) }
+                    write(&|| unsafe { set_string_attr(element, "AXValue", value) })
                 }
             }
-            None => unsafe { set_string_attr(element, "AXValue", value) },
+            None => write(&|| unsafe { set_string_attr(element, "AXValue", value) }),
         };
         // The app may still apply a write that timed out, so neither step the
         // control nor call it a failure.
-        if err != kAXErrorSuccess && (timed_out || err == kAXErrorCannotComplete) {
-            return Err(super::click::action_error(
-                "the AXValue write",
-                kAXErrorCannotComplete,
-            ));
+        let unconfirmed =
+            || super::click::action_error("the AXValue write", kAXErrorCannotComplete, took);
+        if err != kAXErrorSuccess && timed_out {
+            return Err(unconfirmed());
         }
         if err == kAXErrorSuccess {
             unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
@@ -848,7 +853,7 @@ fn set_value_blocking(
                 } else if focused == kAXErrorSuccess && {
                     let err = unsafe { set_string_attr(element, "AXValue", value) };
                     if err == kAXErrorCannotComplete {
-                        return Err(super::click::action_error("the AXValue write", err));
+                        return Err(unconfirmed());
                     }
                     err == kAXErrorSuccess
                 } {
@@ -932,9 +937,13 @@ fn set_value_blocking(
                     not_applied: false,
                     document_edited: None,
                 })
+            } else if err == kAXErrorCannotComplete {
+                Err(unconfirmed())
             } else {
                 anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
             }
+        } else if err == kAXErrorCannotComplete {
+            Err(unconfirmed())
         } else {
             anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
         }
@@ -1529,7 +1538,8 @@ fn select_popup_option(
     let result = match matching_option(&option_pairs(&options), value) {
         Some(i) => {
             let option = &options[i];
-            let err = unsafe { perform_action(option.element, "AXPress") };
+            let (err, took) =
+                super::click::timed(|| unsafe { perform_action(option.element, "AXPress") });
             if err == kAXErrorSuccess {
                 let label = if option.title.is_empty() {
                     &option.value
@@ -1549,7 +1559,11 @@ fn select_popup_option(
                 if opened_menu {
                     dismiss_popup_menu(element, pid);
                 }
-                Err(super::click::action_error("AXPress on the menu item", err))
+                Err(super::click::action_error(
+                    "AXPress on the menu item",
+                    err,
+                    took,
+                ))
             }
         }
         None => {

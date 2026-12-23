@@ -618,6 +618,7 @@ impl Tool for TypeTextTool {
                         super::element_disabled_error(pid, wid, &e, delivery_mode.is_foreground())
                     })
                 })
+                .or_else(|| super::click::outcome_unknown_result(&e))
                 .unwrap_or_else(|| ToolResult::error(format!("type_text failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -1085,6 +1086,29 @@ fn typed_progress(before: Option<&str>, after: Option<&str>, text: &str) -> Type
     } else {
         TypedProgress::Partial(delivered)
     }
+}
+
+/// Whether the field holds `text` once more than before a write that returned
+/// an error. A field that already held it, or cannot be read, proves nothing.
+fn text_appeared(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
+    let (Some(before), Some(after), false) = (before, after, text.is_empty()) else {
+        return false;
+    };
+    after.matches(text).count() > before.matches(text).count()
+}
+
+/// Whether typing the text as keys after a write that returned `err` could
+/// enter it twice: the app may still take the write from its queue, or the
+/// field changed, so that part of the text or a corrected form of it is there.
+fn failed_write_may_have_landed(
+    err: crate::ax::bindings::AXError,
+    took: std::time::Duration,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> bool {
+    let changed = matches!((before, after), (Some(before), Some(after)) if before != after);
+    super::click::may_act_later(err, took)
+        || (changed && super::click::error_leaves_effect_open(err))
 }
 
 /// Read the focused/target field's `AXValue`, for before/after read-back.
@@ -1998,7 +2022,8 @@ fn type_text_in_key_window(
                     let (location, length) = unsafe { selected_range(element)? };
                     replace_utf16_range(value, location, length, body)
                 });
-        let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
+        let (err, took) =
+            super::click::timed(|| unsafe { set_string_attr(element, "AXSelectedText", ax_text) });
         // Classify the atomic write before considering synthesis. Complete AX
         // delivery returns immediately. Partial delivery is surfaced as such
         // instead of appending the full payload again. When synthesis would
@@ -2007,6 +2032,8 @@ fn type_text_in_key_window(
         let after = unsafe { copy_string_attr(element, "AXValue") };
         let ax_progress = if err == kAXErrorSuccess {
             Some(typed_progress(before.as_deref(), after.as_deref(), ax_text))
+        } else if text_appeared(before.as_deref(), after.as_deref(), ax_text) {
+            Some(TypedProgress::Complete)
         } else {
             None
         };
@@ -2056,6 +2083,15 @@ fn type_text_in_key_window(
             unsafe {
                 CFRelease(element as _);
             }
+        }
+        if ax_progress.is_none()
+            && failed_write_may_have_landed(err, took, before.as_deref(), after.as_deref())
+        {
+            return Err(super::click::action_error(
+                "the text write",
+                err,
+                std::time::Duration::MAX,
+            ));
         }
         if ax_progress == Some(TypedProgress::Complete) {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
@@ -2965,6 +3001,41 @@ mod tests {
             after_unlanded_ax_write(None, true),
             UnlandedAxWrite::TypeKeys(AxAttempt::Rejected)
         );
+    }
+
+    /// Keys follow a refused write only when the app answered promptly and
+    /// the text is not there.
+    #[test]
+    fn keys_follow_a_failed_write_only_after_a_prompt_error_without_its_text() {
+        use super::{failed_write_may_have_landed as may_have_landed, text_appeared};
+        use crate::tools::click::{action_error, outcome_unknown_result};
+        let (quick, slow) = (
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(2),
+        );
+        let same = (Some("ab"), Some("ab"));
+        for err in [-25204, -25213] {
+            assert!(!may_have_landed(err, quick, same.0, same.1), "{err}");
+            assert!(!may_have_landed(err, quick, None, None), "{err}");
+            assert!(may_have_landed(err, slow, same.0, same.1), "{err}");
+            assert!(may_have_landed(err, slow, None, None), "{err}");
+        }
+        // An answer, however late, leaves nothing in the queue.
+        assert!(!may_have_landed(-25205, slow, same.0, same.1));
+        // Part of the text is there: the keys would add all of it.
+        assert!(may_have_landed(-25204, quick, Some("ab"), Some("ab h")));
+        assert!(!may_have_landed(-25201, quick, Some("ab"), Some("ab h")));
+        let unknown = outcome_unknown_result(&action_error("the text write", -25204, slow))
+            .and_then(|result| result.structured_content)
+            .expect("an unknown outcome");
+        assert_eq!(unknown["effect"], "unverifiable");
+
+        assert!(text_appeared(Some("ab"), Some("ab hi"), "hi"));
+        assert!(text_appeared(Some("hi"), Some("hihi"), "hi"));
+        assert!(!text_appeared(Some("hi"), Some("hi"), "hi"));
+        assert!(!text_appeared(Some("ab"), Some("ab"), "hi"));
+        assert!(!text_appeared(None, Some("hi"), "hi"));
+        assert!(!text_appeared(Some(""), None, "hi"));
     }
 
     #[test]

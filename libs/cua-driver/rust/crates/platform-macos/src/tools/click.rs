@@ -161,10 +161,14 @@ pub(super) struct ActionOutcomeUnknown {
     error: crate::ax::bindings::AXError,
 }
 
-/// The error for an action that returned `error`; see
+/// The error for an action that returned `error` after `took`; see
 /// [`press_error_may_have_acted`].
-pub(super) fn action_error(action: &str, error: crate::ax::bindings::AXError) -> anyhow::Error {
-    if press_error_may_have_acted(error) {
+pub(super) fn action_error(
+    action: &str,
+    error: crate::ax::bindings::AXError,
+    took: std::time::Duration,
+) -> anyhow::Error {
+    if press_error_may_have_acted(error, took) {
         ActionOutcomeUnknown {
             action: action.to_owned(),
             error,
@@ -470,15 +474,34 @@ enum HitTestAction {
     Selected,
 }
 
-/// Whether an app may have carried out a request that returned `err`. AppKit
-/// apps return several errors from a press they performed (#3835), and "cannot
-/// complete" is also the messaging timeout: a busy app can still take the
-/// request from its queue later. Only an illegal argument, an invalid element
-/// and a disabled API mean that the request never reached the app.
-pub(super) fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
+/// An error that came back sooner than this was the app's answer. A request
+/// that got none runs into the messaging timeout, 2 s or more for every press
+/// and write judged here.
+const QUICK_ERROR: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Run one AX request and say how long it took.
+pub(super) fn timed<T>(request: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let result = request();
+    (result, started.elapsed())
+}
+
+/// Whether an app may have carried out a request that returned `err` after
+/// `took`. AppKit apps return several errors from a press they performed
+/// (#3835), and "cannot complete" is also the messaging timeout. Only an
+/// illegal argument, an invalid element, a disabled API and a prompt
+/// "parameterized attribute unsupported" mean that nothing happened.
+pub(super) fn press_error_may_have_acted(
+    err: crate::ax::bindings::AXError,
+    took: std::time::Duration,
+) -> bool {
     use crate::ax::bindings::{
-        kAXErrorAPIDisabled, kAXErrorIllegalArgument, kAXErrorInvalidUIElement, kAXErrorSuccess,
+        kAXErrorAPIDisabled, kAXErrorIllegalArgument, kAXErrorInvalidUIElement,
+        kAXErrorParameterizedAttributeUnsupported, kAXErrorSuccess,
     };
+    if err == kAXErrorParameterizedAttributeUnsupported {
+        return took >= QUICK_ERROR;
+    }
     ![
         kAXErrorSuccess,
         kAXErrorIllegalArgument,
@@ -486,6 +509,93 @@ pub(super) fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> b
         kAXErrorAPIDisabled,
     ]
     .contains(&err)
+}
+
+/// Whether a prompt `err` still calls for a look at the effect before the same
+/// thing is sent another way. An invalid element, for one, is gone without a
+/// press.
+pub(super) fn error_leaves_effect_open(err: crate::ax::bindings::AXError) -> bool {
+    press_error_may_have_acted(err, std::time::Duration::MAX)
+}
+
+/// Whether the app gave no answer in time, so that it can still take the
+/// request from its queue: sending the same thing another way now could make
+/// it happen twice. After a prompt error the other way stays open, because
+/// some apps refuse the AX request and take the click or the keys.
+pub(super) fn may_act_later(err: crate::ax::bindings::AXError, took: std::time::Duration) -> bool {
+    use crate::ax::bindings::{kAXErrorCannotComplete, kAXErrorParameterizedAttributeUnsupported};
+    took >= QUICK_ERROR
+        && [
+            kAXErrorCannotComplete,
+            kAXErrorParameterizedAttributeUnsupported,
+        ]
+        .contains(&err)
+}
+
+/// What a press can leave to see: the element's value and the app's windows,
+/// its open menus included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PressTraces {
+    gone: bool,
+    value: Option<String>,
+    windows: Option<Vec<u32>>,
+}
+
+impl PressTraces {
+    /// `element` must be a valid (retained) `AXUIElementRef`.
+    unsafe fn read(pid: i32, element: AXUIElementRef) -> Self {
+        let windows = crate::windows::all_windows_any_layer();
+        Self {
+            gone: crate::ax::bindings::element_destroyed(element),
+            value: crate::ax::bindings::copy_stringish_attr(element, "AXValue")
+                .map(|value| value.state_value),
+            windows: (!windows.is_empty()).then(|| {
+                windows
+                    .iter()
+                    .filter(|window| window.pid == pid && window.is_on_screen)
+                    .map(|window| window.window_id)
+                    .collect()
+            }),
+        }
+    }
+
+    /// Whether `now` shows that the press happened since `self`.
+    fn show_press(&self, now: &Self) -> bool {
+        let value_changed = matches!(
+            (&self.value, &now.value),
+            (Some(before), Some(after)) if before != after
+        );
+        let window_opened = matches!(
+            (&self.windows, &now.windows),
+            (Some(before), Some(after)) if after.iter().any(|id| !before.contains(id))
+        );
+        (now.gone && !self.gone) || value_changed || window_opened
+    }
+}
+
+/// What follows a hit-test press that returned an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterPressError {
+    /// It may still happen: send nothing more.
+    Unconfirmed,
+    /// Its effect is there.
+    Pressed,
+    /// Send the pointer click.
+    Click,
+}
+
+fn after_press_error(
+    err: crate::ax::bindings::AXError,
+    took: std::time::Duration,
+    effect_shows: impl FnOnce() -> bool,
+) -> AfterPressError {
+    if may_act_later(err, took) {
+        AfterPressError::Unconfirmed
+    } else if error_leaves_effect_open(err) && effect_shows() {
+        AfterPressError::Pressed
+    } else {
+        AfterPressError::Click
+    }
 }
 
 /// Whether a toggle's value moving from `before` to `now` is what pressing it
@@ -1990,14 +2100,21 @@ impl ClickTool {
                         crate::input::ax_actions::focus_element(element as usize).is_ok()
                     } else {
                         let press = core_foundation::string::CFString::new("AXPress");
-                        let err = AXUIElementPerformAction(element, press.as_concrete_TypeRef());
-                        // The app may still press it later: a pointer click
-                        // now could be the second one.
-                        if err == crate::ax::bindings::kAXErrorCannotComplete {
-                            CFRelease(element as _);
-                            return Err(action_error("AXPress", err));
-                        }
+                        let before = PressTraces::read(pid, element);
+                        let (err, took) = timed(|| {
+                            AXUIElementPerformAction(element, press.as_concrete_TypeRef())
+                        });
                         err == kAXErrorSuccess
+                            || match after_press_error(err, took, || {
+                                before.show_press(&PressTraces::read(pid, element))
+                            }) {
+                                AfterPressError::Unconfirmed => {
+                                    CFRelease(element as _);
+                                    return Err(action_error("AXPress", err, took));
+                                }
+                                AfterPressError::Pressed => true,
+                                AfterPressError::Click => false,
+                            }
                     };
                     CFRelease(element as _);
                     Ok(delivered.then_some(if focus_only {
@@ -2893,6 +3010,7 @@ fn perform_ax_click(
     unsafe { ensure_sheet_clear(element) }?;
     let pressed_at = std::time::Instant::now();
     let err = unsafe { crate::ax::bindings::perform_action(element, ax_action) };
+    let took = pressed_at.elapsed();
     if err != crate::ax::bindings::kAXErrorSuccess {
         if let Some((now, before)) = window_before.as_ref().and_then(|(window, before)| {
             unsafe { replaced_by_open(element, err, window, before) }.map(|now| (now, before))
@@ -2914,7 +3032,7 @@ fn perform_ax_click(
         }
         // Checked before the row-selection fallback, which writes AXSelected
         // on an ancestor: a toggle whose press landed needs no other write.
-        if let Some(before) = toggle_before.filter(|_| press_error_may_have_acted(err)) {
+        if let Some(before) = toggle_before.filter(|_| press_error_may_have_acted(err, took)) {
             if let Some(now) = settled_value(
                 |now| toggle_press_shows(&role, &before, now),
                 read_value,
@@ -2945,7 +3063,7 @@ fn perform_ax_click(
                     )));
             }
         }
-        return Err(action_error(ax_action, err));
+        return Err(action_error(ax_action, err, took));
     }
 
     let mut summary = format!("✅ Performed {ax_action} on [{idx}] {role} \"{title}\".");
@@ -3557,24 +3675,90 @@ mod tests {
     /// other, a timeout included, leaves open whether the app acts (#3835).
     #[test]
     fn only_errors_that_prove_nothing_was_sent_count_as_not_acted() {
-        for unknown in [-25200, -25204, -25205, -25206, -25208] {
-            assert!(press_error_may_have_acted(unknown), "{unknown}");
+        for took in [QUICK, SLOW] {
+            for unknown in [-25200, -25204, -25205, -25206, -25208] {
+                assert!(press_error_may_have_acted(unknown, took), "{unknown}");
+            }
+            for refused in [0, -25201, -25202, -25211] {
+                assert!(!press_error_may_have_acted(refused, took), "{refused}");
+            }
         }
-        for refused in [0, -25201, -25202, -25211] {
-            assert!(!press_error_may_have_acted(refused), "{refused}");
+        assert!(!press_error_may_have_acted(-25213, QUICK));
+        assert!(press_error_may_have_acted(-25213, SLOW));
+    }
+
+    const QUICK: std::time::Duration = std::time::Duration::from_millis(20);
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A click after a press that timed out could be the second one. After a
+    /// prompt error it is how some apps take the click at all.
+    #[test]
+    fn a_pointer_click_follows_only_a_prompt_error_without_effect() {
+        use super::{after_press_error, AfterPressError};
+        for err in [-25204, -25213] {
+            assert_eq!(
+                after_press_error(err, SLOW, || panic!("a busy app is not read")),
+                AfterPressError::Unconfirmed
+            );
+        }
+        for err in [-25200, -25204, -25205, -25213] {
+            assert_eq!(
+                after_press_error(err, QUICK, || false),
+                AfterPressError::Click
+            );
+            assert_eq!(
+                after_press_error(err, QUICK, || true),
+                AfterPressError::Pressed
+            );
         }
     }
 
     #[test]
+    fn an_element_that_vanished_before_the_press_still_gets_the_pointer_click() {
+        use super::{after_press_error, AfterPressError};
+        for err in [-25201, -25202, -25211] {
+            for took in [QUICK, SLOW] {
+                assert_eq!(
+                    after_press_error(err, took, || true),
+                    AfterPressError::Click
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_shows_in_its_value_a_new_window_or_a_vanished_element() {
+        use super::PressTraces;
+        let before = PressTraces {
+            gone: false,
+            value: Some("0".into()),
+            windows: Some(vec![1, 2]),
+        };
+        let shows = |change: &dyn Fn(&mut PressTraces)| {
+            let mut now = before.clone();
+            change(&mut now);
+            before.show_press(&now)
+        };
+        assert!(!shows(&|_| {}));
+        assert!(shows(&|now| now.value = Some("1".into())));
+        assert!(shows(&|now| now.windows = Some(vec![1, 2, 3])));
+        assert!(shows(&|now| now.gone = true));
+        // What cannot be read, and a window that closed, prove nothing.
+        assert!(!shows(&|now| now.value = None));
+        assert!(!shows(&|now| now.windows = None));
+        assert!(!shows(&|now| now.windows = Some(vec![1])));
+    }
+
+    #[test]
     fn an_error_after_an_action_that_may_have_worked_is_reported_as_unknown() {
-        let result = super::outcome_unknown_result(&super::action_error("AXOpen", -25205))
+        let result = super::outcome_unknown_result(&super::action_error("AXOpen", -25205, QUICK))
             .expect("an unknown outcome");
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["code"], "delivery_failed");
         assert_eq!(structured["effect"], "unverifiable");
         // The request never reached the app: a plain failure.
-        let refused = super::action_error("AXOpen", -25202);
+        let refused = super::action_error("AXOpen", -25202, SLOW);
         assert!(super::outcome_unknown_result(&refused).is_none());
         assert!(refused.to_string().contains("-25202"));
     }

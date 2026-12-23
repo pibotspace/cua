@@ -264,7 +264,7 @@ fn ax_double_click(
     // Try AXOpen first (Finder items, openable list rows, document cells).
     if has_ax_open {
         let window_before = unsafe { super::click::window_before_open(element) };
-        let err = unsafe { perform_action(element, "AXOpen") };
+        let (err, took) = super::click::timed(|| unsafe { perform_action(element, "AXOpen") });
         if err == kAXErrorSuccess {
             return Ok(format!("AXOpen performed on element [{idx}]."));
         }
@@ -279,7 +279,7 @@ fn ax_double_click(
             ));
         }
         if !foreground {
-            let error = super::click::action_error("AXOpen", err);
+            let error = super::click::action_error("AXOpen", err, took);
             if super::click::outcome_unknown_result(&error).is_some() {
                 return Err(error);
             }

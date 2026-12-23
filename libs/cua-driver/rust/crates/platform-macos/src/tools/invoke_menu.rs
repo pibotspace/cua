@@ -315,9 +315,9 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), MenuPathError> {
                 }
             };
             pressed = true;
-            let error = perform_action(target, action);
+            let (error, took) = super::click::timed(|| perform_action(target, action));
             CFRelease(target as CFTypeRef);
-            if depth + 1 == path.len() && super::click::press_error_may_have_acted(error) {
+            if depth + 1 == path.len() && super::click::press_error_may_have_acted(error, took) {
                 return Err(MenuPathError::Unconfirmed {
                     error,
                     menu_may_be_open: true,
@@ -575,11 +575,13 @@ impl From<String> for MenuPathError {
     }
 }
 
-/// The app returned `error` for the final item's press, which leaves open
+/// The app returned `error` for the final item's press, and
+/// [`super::click::press_error_may_have_acted`] holds for it. That leaves open
 /// whether it ran the command or still will: never `refused`, which a caller
 /// takes as leave to send it again.
 fn unconfirmed_press(error: AXError) -> ToolResult {
-    let error = super::click::action_error("the press of the final menu item", error);
+    let error =
+        super::click::action_error("the press of the final menu item", error, Duration::MAX);
     super::click::outcome_unknown_result(&error).unwrap_or_else(|| refusal(error.to_string()))
 }
 
@@ -977,8 +979,9 @@ unsafe fn invoke_path_in_background(
                 false => Err(disabled_in_background(path, is_save)),
             };
         };
-        let error = admission.admit(|| perform_action(target, action))?;
-        if super::click::press_error_may_have_acted(error) {
+        let (error, took) =
+            admission.admit(|| super::click::timed(|| perform_action(target, action)))?;
+        if super::click::press_error_may_have_acted(error, took) {
             return Err(BackgroundPressError::Unconfirmed(error));
         }
         if error != kAXErrorSuccess {
@@ -1199,9 +1202,11 @@ unsafe fn press_in_opened_menus(
             // The wait above can outlast a document closing or key moving to
             // a sibling: re-read the context immediately before the press.
             require_live_menu_window(app, window_id)?;
-            match admission.admit(|| perform_action(item, action))? {
+            let (error, took) =
+                admission.admit(|| super::click::timed(|| perform_action(item, action)))?;
+            match error {
                 error if error == kAXErrorSuccess => Ok(true),
-                error if super::click::press_error_may_have_acted(error) => {
+                error if super::click::press_error_may_have_acted(error, took) => {
                     Err(BackgroundPressError::Unconfirmed(error))
                 }
                 error => Err(BackgroundPressError::Other(format!(
