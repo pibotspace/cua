@@ -26,7 +26,8 @@ use std::sync::Arc;
 use crate::apps;
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_url_attr,
-    kAXErrorSuccess, perform_action, set_number_attr, set_string_attr, AXUIElementRef,
+    kAXErrorCannotComplete, kAXErrorSuccess, perform_action, set_number_attr, set_string_attr,
+    AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -335,7 +336,8 @@ impl Tool for SetValueTool {
             }
             Ok(Err(e)) => match e.downcast_ref::<NotWritten>() {
                 Some(not_written) => not_written.result(),
-                None => ToolResult::error(format!("set_value failed: {e}")),
+                None => super::click::outcome_unknown_result(&e)
+                    .unwrap_or_else(|| ToolResult::error(format!("set_value failed: {e}"))),
             },
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -777,9 +779,11 @@ fn set_value_blocking(
             }
             None => unsafe { copy_string_attr(element, "AXValue") },
         };
+        let mut timed_out = false;
         let err = match numeric_target {
             Some(n) => {
                 let e = unsafe { set_number_attr(element, "AXValue", n) };
+                timed_out = e == kAXErrorCannotComplete;
                 if e == kAXErrorSuccess {
                     e
                 } else {
@@ -788,6 +792,14 @@ fn set_value_blocking(
             }
             None => unsafe { set_string_attr(element, "AXValue", value) },
         };
+        // The app may still apply a write that timed out, so neither step the
+        // control nor call it a failure.
+        if err != kAXErrorSuccess && (timed_out || err == kAXErrorCannotComplete) {
+            return Err(super::click::action_error(
+                "the AXValue write",
+                kAXErrorCannotComplete,
+            ));
+        }
         if err == kAXErrorSuccess {
             unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
             let mut after = unsafe { copy_string_attr(element, "AXValue") };
@@ -833,9 +845,13 @@ fn set_value_blocking(
                     after = unsafe { copy_string_attr(element, "AXValue") };
                     (verified, changed) =
                         classify_write(before.as_deref(), after.as_deref(), value, false);
-                } else if focused == kAXErrorSuccess
-                    && unsafe { set_string_attr(element, "AXValue", value) } == kAXErrorSuccess
-                {
+                } else if focused == kAXErrorSuccess && {
+                    let err = unsafe { set_string_attr(element, "AXValue", value) };
+                    if err == kAXErrorCannotComplete {
+                        return Err(super::click::action_error("the AXValue write", err));
+                    }
+                    err == kAXErrorSuccess
+                } {
                     focused_retry = true;
                     for _ in 0..NOT_APPLIED_REREADS {
                         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1533,9 +1549,7 @@ fn select_popup_option(
                 if opened_menu {
                     dismiss_popup_menu(element, pid);
                 }
-                Err(anyhow::anyhow!(
-                    "AXPress on menu item failed with error {err}"
-                ))
+                Err(super::click::action_error("AXPress on the menu item", err))
             }
         }
         None => {

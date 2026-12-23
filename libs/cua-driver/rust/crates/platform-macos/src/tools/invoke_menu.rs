@@ -24,7 +24,7 @@ use std::{
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_ax_windows, copy_ax_windows_including,
     copy_bool_attr, copy_children, copy_element_attr, copy_string_attr, kAXErrorSuccess,
-    perform_action, set_bool_attr_true, AXUIElementCreateApplication, AXUIElementRef,
+    perform_action, set_bool_attr_true, AXError, AXUIElementCreateApplication, AXUIElementRef,
     AXUIElementSetMessagingTimeout,
 };
 
@@ -272,10 +272,12 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
     order.iter().copied().find(|action| supports(action))
 }
 
-unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
+unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), MenuPathError> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
-        return Err("invoke_menu: target application is unavailable".into());
+        return Err("invoke_menu: target application is unavailable"
+            .to_owned()
+            .into());
     }
     set_messaging_timeout(app);
 
@@ -299,7 +301,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
 
             if copy_bool_attr(target, "AXEnabled") == Some(false) {
                 CFRelease(target as CFTypeRef);
-                return Err(format!("invoke_menu: path segment {depth} is disabled"));
+                return Err(format!("invoke_menu: path segment {depth} is disabled").into());
             }
             let actions = copy_action_names(target);
             let action = choose_action(&actions, depth + 1 == path.len()).ok_or_else(|| {
@@ -309,16 +311,23 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                 Ok(action) => action,
                 Err(error) => {
                     CFRelease(target as CFTypeRef);
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             pressed = true;
             let error = perform_action(target, action);
             CFRelease(target as CFTypeRef);
+            if depth + 1 == path.len() && super::click::press_error_may_have_acted(error) {
+                return Err(MenuPathError::Unconfirmed {
+                    error,
+                    menu_may_be_open: true,
+                });
+            }
             if error != kAXErrorSuccess {
                 return Err(format!(
                     "invoke_menu: native action for path segment {depth} failed with AX error {error}"
-                ));
+                )
+                .into());
             }
             if depth + 1 != path.len() {
                 std::thread::sleep(Duration::from_millis(80));
@@ -335,7 +344,13 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
             return error;
         }
         let closed = close_opened_menu(app, pid, &path[0], &menus_before);
-        failure_after_press(error, &path[0], closed)
+        match error {
+            MenuPathError::NotRun(error) => failure_after_press(error, &path[0], closed).into(),
+            MenuPathError::Unconfirmed { error, .. } => MenuPathError::Unconfirmed {
+                error,
+                menu_may_be_open: closed != Some(true),
+            },
+        }
     });
 
     CFRelease(app as CFTypeRef);
@@ -542,9 +557,37 @@ fn structured_refusal(code: &str, message: String) -> ToolResult {
     }))
 }
 
+/// Why `invoke_menu` on the app in front did not complete.
+#[derive(Debug)]
+enum MenuPathError {
+    /// The final item was not pressed.
+    NotRun(String),
+    /// See [`unconfirmed_press`].
+    Unconfirmed {
+        error: AXError,
+        menu_may_be_open: bool,
+    },
+}
+
+impl From<String> for MenuPathError {
+    fn from(message: String) -> Self {
+        Self::NotRun(message)
+    }
+}
+
+/// The app returned `error` for the final item's press, which leaves open
+/// whether it ran the command or still will: never `refused`, which a caller
+/// takes as leave to send it again.
+fn unconfirmed_press(error: AXError) -> ToolResult {
+    let error = super::click::action_error("the press of the final menu item", error);
+    super::click::outcome_unknown_result(&error).unwrap_or_else(|| refusal(error.to_string()))
+}
+
 /// Why a background menu item could not be pressed.
 #[derive(Debug)]
 enum BackgroundPressError {
+    /// See [`unconfirmed_press`].
+    Unconfirmed(AXError),
     /// macOS keeps the item disabled while the app is in the background.
     Disabled {
         message: String,
@@ -935,6 +978,9 @@ unsafe fn invoke_path_in_background(
             };
         };
         let error = admission.admit(|| perform_action(target, action))?;
+        if super::click::press_error_may_have_acted(error) {
+            return Err(BackgroundPressError::Unconfirmed(error));
+        }
         if error != kAXErrorSuccess {
             return Err(BackgroundPressError::Other(format!(
                 "invoke_menu: native action for the final menu item failed with AX error {error}"
@@ -952,6 +998,7 @@ unsafe fn invoke_path_in_background(
         enable_wait_ms = enable_wait.map(|wait| wait.as_millis() as u64),
         menu_opened = menus_before.is_some(),
         pressed = result.is_ok(),
+        unconfirmed = matches!(result, Err(BackgroundPressError::Unconfirmed(_))),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "background menu command"
     );
@@ -1154,6 +1201,9 @@ unsafe fn press_in_opened_menus(
             require_live_menu_window(app, window_id)?;
             match admission.admit(|| perform_action(item, action))? {
                 error if error == kAXErrorSuccess => Ok(true),
+                error if super::click::press_error_may_have_acted(error) => {
+                    Err(BackgroundPressError::Unconfirmed(error))
+                }
                 error => Err(BackgroundPressError::Other(format!(
                     "invoke_menu: native action for the final menu item failed with AX error \
                      {error}"
@@ -1407,6 +1457,7 @@ pub(super) async fn run_in_background(
             add_key_window(&mut result, key);
             result
         }
+        Ok(Err(BackgroundPressError::Unconfirmed(error))) => unconfirmed_press(error),
         Ok(Err(BackgroundPressError::Other(error))) => refusal(error),
         Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
     };
@@ -1427,6 +1478,12 @@ fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
          other input."
     );
     match result.content.first_mut() {
+        // A caller knows an unconfirmed action by how its text starts.
+        Some(cua_driver_core::protocol::Content::Text { text, .. })
+            if text.starts_with("AX action unconfirmed:") =>
+        {
+            *text = format!("{text} {warning}");
+        }
         Some(cua_driver_core::protocol::Content::Text { text, .. }) => {
             *text = format!("{warning} {text}");
         }
@@ -1533,6 +1590,7 @@ impl Tool for InvokeMenuTool {
             return run_in_background(pid, window_id, path, MenuRequest::Path, !app_in_front).await;
         }
 
+        let top = path[0].clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let prior_frontmost = live_frontmost_app().or_else(crate::apps::frontmost_pid);
             let prior_frontmost_window = prior_frontmost.and_then(|prior| {
@@ -1541,6 +1599,7 @@ impl Tool for InvokeMenuTool {
             let needs_activation = prior_frontmost != Some(pid);
 
             let result = focus_exact_window(pid, window_id)
+                .map_err(MenuPathError::from)
                 .and_then(|()| unsafe { invoke_path(pid, &path) });
 
             // Restore the exact prior key window when one was observable,
@@ -1584,7 +1643,17 @@ impl Tool for InvokeMenuTool {
                 .build()
                 .expect("invoke_menu record is valid"),
             ),
-            Ok(Err(error)) => refusal(error),
+            Ok(Err(MenuPathError::NotRun(error))) => refusal(error),
+            Ok(Err(MenuPathError::Unconfirmed {
+                error,
+                menu_may_be_open,
+            })) => {
+                let mut result = unconfirmed_press(error);
+                if menu_may_be_open {
+                    warn_menu_may_be_open(&mut result, &top);
+                }
+                result
+            }
             Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
         }
     }
@@ -1837,6 +1906,28 @@ mod tests {
                 PressPreparation::Enable
             );
         }
+    }
+
+    #[test]
+    fn a_press_the_app_may_still_run_is_never_reported_as_refused() {
+        // A busy app does not answer before the messaging timeout, and runs
+        // the command once it is free.
+        let mut result = unconfirmed_press(crate::ax::bindings::kAXErrorCannotComplete);
+        warn_menu_may_be_open(&mut result, "Edit");
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["effect"], "unverifiable");
+        assert_eq!(data["code"], "delivery_failed");
+        assert_eq!(data["menu_may_be_open"], true);
+        assert!(data.get("status").is_none() && data.get("refusal").is_none());
+        let cua_driver_core::protocol::Content::Text { text, .. } = &result.content[0] else {
+            panic!("a text reply");
+        };
+        assert!(text.starts_with("AX action unconfirmed:"), "{text}");
+
+        // An item that no longer exists took nothing.
+        let gone = unconfirmed_press(crate::ax::bindings::kAXErrorInvalidUIElement);
+        assert_eq!(gone.structured_content.unwrap()["status"], "refused");
     }
 
     #[test]

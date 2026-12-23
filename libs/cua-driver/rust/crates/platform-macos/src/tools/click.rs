@@ -154,7 +154,7 @@ fn sheet_refusal(error: &anyhow::Error) -> Option<ToolResult> {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the app returned AX error {error} for {action}, but apps also return it after doing what was \
-     asked, so whether it happened is unknown. Read the window before repeating it"
+     asked, or do it later, so whether it happened is unknown. Read the window before repeating it"
 )]
 pub(super) struct ActionOutcomeUnknown {
     action: String,
@@ -470,16 +470,22 @@ enum HitTestAction {
     Selected,
 }
 
-/// AX errors that AppKit apps return from a press they performed (#3835).
-/// Errors that mean the request never reached the app (illegal argument,
-/// invalid element, cannot complete, API disabled) are not among them.
-fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
+/// Whether an app may have carried out a request that returned `err`. AppKit
+/// apps return several errors from a press they performed (#3835), and "cannot
+/// complete" is also the messaging timeout: a busy app can still take the
+/// request from its queue later. Only an illegal argument, an invalid element
+/// and a disabled API mean that the request never reached the app.
+pub(super) fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
     use crate::ax::bindings::{
-        kAXErrorActionUnsupported, kAXErrorAttributeUnsupported, kAXErrorFailure,
+        kAXErrorAPIDisabled, kAXErrorIllegalArgument, kAXErrorInvalidUIElement, kAXErrorSuccess,
     };
-    err == kAXErrorFailure
-        || err == kAXErrorAttributeUnsupported
-        || err == kAXErrorActionUnsupported
+    ![
+        kAXErrorSuccess,
+        kAXErrorIllegalArgument,
+        kAXErrorInvalidUIElement,
+        kAXErrorAPIDisabled,
+    ]
+    .contains(&err)
 }
 
 /// Whether a toggle's value moving from `before` to `now` is what pressing it
@@ -1984,8 +1990,14 @@ impl ClickTool {
                         crate::input::ax_actions::focus_element(element as usize).is_ok()
                     } else {
                         let press = core_foundation::string::CFString::new("AXPress");
-                        AXUIElementPerformAction(element, press.as_concrete_TypeRef())
-                            == kAXErrorSuccess
+                        let err = AXUIElementPerformAction(element, press.as_concrete_TypeRef());
+                        // The app may still press it later: a pointer click
+                        // now could be the second one.
+                        if err == crate::ax::bindings::kAXErrorCannotComplete {
+                            CFRelease(element as _);
+                            return Err(action_error("AXPress", err));
+                        }
+                        err == kAXErrorSuccess
                     };
                     CFRelease(element as _);
                     Ok(delivered.then_some(if focus_only {
@@ -2031,6 +2043,11 @@ impl ClickTool {
                             .with_structured(serde_json::json!({
                                 "code": "background_unavailable"
                             }));
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(unknown) = outcome_unknown_result(&error) {
+                            return unknown;
+                        }
                     }
                     _ => {}
                 }
@@ -3536,14 +3553,14 @@ mod tests {
         ));
     }
 
-    /// Only errors an app returns after acting qualify; errors that mean the
-    /// request never reached the app keep failing (#3835).
+    /// Errors that mean the request never reached the app keep failing; any
+    /// other, a timeout included, leaves open whether the app acts (#3835).
     #[test]
-    fn only_errors_an_app_returns_after_acting_qualify() {
-        assert!(press_error_may_have_acted(-25200));
-        assert!(press_error_may_have_acted(-25205));
-        assert!(press_error_may_have_acted(-25206));
-        for refused in [-25201, -25202, -25204, -25211] {
+    fn only_errors_that_prove_nothing_was_sent_count_as_not_acted() {
+        for unknown in [-25200, -25204, -25205, -25206, -25208] {
+            assert!(press_error_may_have_acted(unknown), "{unknown}");
+        }
+        for refused in [0, -25201, -25202, -25211] {
             assert!(!press_error_may_have_acted(refused), "{refused}");
         }
     }

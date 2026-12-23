@@ -462,7 +462,7 @@ impl Tool for HotkeyTool {
                         .unwrap_or(false);
                     let menu_result = menu_route_result(menu_result, vcl, focused.as_deref());
                     if let Some(result) = menu_result {
-                        log_route(ShortcutRoute::Menu, result.is_error != Some(true));
+                        log_route(ShortcutRoute::Menu, menu_press_sent(&result));
                         return result;
                     }
                 }
@@ -710,7 +710,7 @@ impl Tool for HotkeyTool {
         } else {
             ShortcutRoute::Keys
         };
-        log_route(route, matches!(result, Ok(Ok(()))));
+        log_route(route, Some(matches!(result, Ok(Ok(())))));
 
         match result {
             Ok(Err(error)) if error.is::<EditorClosed>() => super::background_refusal_result(
@@ -762,9 +762,21 @@ enum ShortcutRoute {
     Foreground,
 }
 
-/// Note the way only, never the keys or the menu item.
-fn log_route(route: ShortcutRoute, sent: bool) {
-    tracing::debug!(?route, sent, "shortcut");
+/// Note the way only, never the keys or the menu item. `sent` is `None` when
+/// the app may or may not run the command.
+fn log_route(route: ShortcutRoute, sent: Option<bool>) {
+    tracing::debug!(?route, ?sent, "shortcut");
+}
+
+fn menu_press_sent(result: &ToolResult) -> Option<bool> {
+    if result.is_error != Some(true) {
+        return Some(true);
+    }
+    let unsure = result
+        .structured_content
+        .as_ref()
+        .is_some_and(|data| data["effect"] == "unverifiable");
+    (!unsure).then_some(false)
 }
 
 /// Keys may follow only a plain `background_unavailable`: not while a menu
