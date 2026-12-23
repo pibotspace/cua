@@ -693,6 +693,7 @@ mod tests {
                     tree_markdown: String::new(),
                     truncated: false,
                     depth_truncated: false,
+                    gaps: Default::default(),
                     walk: budget.outcome(),
                     window_scope: None,
                     ax_enumeration: None,

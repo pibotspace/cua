@@ -395,19 +395,32 @@ pub unsafe fn copy_stringish_attr(
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
+    copy_action_names_checked(element).unwrap_or_default()
+}
+
+/// [`copy_action_names`], keeping "the application did not answer" apart from
+/// "this element has no actions".
+///
+/// # Safety
+///
+/// `element` must be a valid `AXUIElementRef`.
+pub unsafe fn copy_action_names_checked(element: AXUIElementRef) -> Result<Vec<String>, AXError> {
     let mut names: CFArrayRef = std::ptr::null_mut();
     let err = AXUIElementCopyActionNames(element, &mut names);
-    if err != kAXErrorSuccess || names.is_null() {
-        return vec![];
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    if names.is_null() {
+        return Ok(vec![]);
     }
     // Use CFArray<CFStr> (the typed wrapper) to satisfy FromVoid bound.
     let arr = CFArray::<CFStr>::wrap_under_create_rule(names);
-    (0..arr.len())
+    Ok((0..arr.len())
         .filter_map(|i| {
             let cf = arr.get(i)?;
             Some(cf.to_string())
         })
-        .collect()
+        .collect())
 }
 
 /// Read the on-screen center of an AX element (AXPosition + AXSize → center).

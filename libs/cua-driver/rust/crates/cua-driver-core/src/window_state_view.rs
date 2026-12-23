@@ -392,7 +392,12 @@ pub fn apply(
     let mut header_extra = String::new();
     let truncation = truncation_line(structured, &ctx.key);
     if let Some(line) = &truncation {
-        structured["truncation_hint"] = json!(line);
+        // A backend may already say where the read has gaps; keep that.
+        let hint = match structured.get("truncation_hint").and_then(Value::as_str) {
+            Some(gaps) => format!("{line} {gaps}"),
+            None => line.clone(),
+        };
+        structured["truncation_hint"] = json!(hint);
     }
 
     let body;

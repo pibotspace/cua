@@ -760,11 +760,14 @@ impl Tool for GetWindowStateTool {
             _ => elements_json,
         };
         let filtered_element_count = elements_json.len();
-        // The structured array intentionally contains only actionable nodes,
-        // and AX child reads can fail independently of the element/depth caps.
-        // Until the walker exposes a proof over the projected search domain,
-        // absence must remain unknown rather than being claimed complete.
-        let elements_complete = false;
+        // Complete only when the walk read every node under the window and the
+        // menu bar: no node, depth or time limit, no unanswered node, child
+        // list or action list, no menu left closed. `elements` still holds
+        // addressable nodes only; display-only rows are in `observations`.
+        let gaps = tree_result.as_ref().map(|r| &r.gaps);
+        let elements_complete = scope_matched
+            && gaps.is_some_and(|gaps| gaps.is_empty())
+            && tree_result.as_ref().is_some_and(|r| !r.truncated);
 
         let mut structured = serde_json::json!({
             "window_id": window_id,
@@ -785,6 +788,36 @@ impl Tool for GetWindowStateTool {
         }
         if let Some(r) = tree_result.as_ref() {
             r.walk.apply(&mut structured);
+            if let Some(&(first, _, _)) = r.gaps.found.first() {
+                if !r.truncated {
+                    structured["truncation_reason"] = serde_json::json!(first.as_str());
+                }
+                structured["incomplete"] = r
+                    .gaps
+                    .found
+                    .iter()
+                    .map(|(reason, region, count)| {
+                        serde_json::json!({
+                            "reason": reason.as_str(),
+                            "region": region.as_str(),
+                            "count": count,
+                        })
+                    })
+                    .collect();
+                structured["truncation_hint"] = serde_json::json!(format!(
+                    "Not listed: {}.",
+                    r.gaps
+                        .found
+                        .iter()
+                        .map(|(reason, region, count)| format!(
+                            "{} in {} ({count})",
+                            reason.as_str(),
+                            region.as_str()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if scope_matched {
                 cua_driver_core::element_query::publish_observations(
                     &mut structured,

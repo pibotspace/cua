@@ -272,6 +272,39 @@ impl NodeAttributes {
         is_failed_read(error)
     }
 
+    /// Whether the application gave no answer about this node at all.
+    pub(crate) unsafe fn unanswered(&self) -> bool {
+        matches!(self, NodeAttributes::Unanswered) || self.attribute_failed(NodeAttr::Role)
+    }
+
+    /// [`Self::read_failed`], also for a node read attribute by attribute,
+    /// where it costs one more read.
+    pub(crate) unsafe fn attribute_failed(&self, attr: NodeAttr) -> bool {
+        let NodeAttributes::Single(element) = *self else {
+            return self.read_failed(attr);
+        };
+        let name = CFString::new(attr.name());
+        let mut value: CFTypeRef = std::ptr::null();
+        let error = AXUIElementCopyAttributeValue(element, name.as_concrete_TypeRef(), &mut value);
+        if !value.is_null() {
+            CFRelease(value);
+        }
+        is_failed_read(error)
+    }
+
+    /// [`Self::children`], and whether the list could not be read. A node
+    /// that answers "no children" is a leaf; one that fails to answer is not.
+    pub(crate) unsafe fn children_checked(&self) -> (Vec<AXUIElementRef>, bool) {
+        match *self {
+            NodeAttributes::Single(element) => match copy_children_checked(element) {
+                Ok(children) => (children, false),
+                Err(error) => (Vec::new(), is_failed_read(error)),
+            },
+            NodeAttributes::Unanswered => (Vec::new(), true),
+            NodeAttributes::Batch(_) => (self.children(), self.read_failed(NodeAttr::Children)),
+        }
+    }
+
     /// [`copy_children`]: every child element, retained; release each.
     pub(crate) unsafe fn children(&self) -> Vec<AXUIElementRef> {
         match *self {
@@ -386,7 +419,7 @@ pub(crate) unsafe fn copy_string_attrs<const N: usize>(
 
 /// Whether an AXError in a batched reply means the read failed, as opposed to
 /// the element having no such attribute or no value for it.
-fn is_failed_read(error: AXError) -> bool {
+pub(crate) fn is_failed_read(error: AXError) -> bool {
     error != kAXErrorNoValue && error != kAXErrorAttributeUnsupported
 }
 

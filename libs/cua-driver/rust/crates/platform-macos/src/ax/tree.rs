@@ -14,12 +14,12 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
+use super::batch::{copy_string_attrs, is_failed_read, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
-use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
+use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome, WalkStop};
 use std::time::Instant;
 
 /// Default maximum depth for AX tree walks. Deep menus and complex web views
@@ -224,6 +224,100 @@ fn is_addressable(actions_present: bool, value_settable: bool) -> bool {
     actions_present || value_settable
 }
 
+/// The part of the window a walk is in, for saying where a read has a gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkRegion {
+    #[default]
+    Window,
+    MenuBar,
+    Toolbar,
+    Sheet,
+    Page,
+}
+
+impl WalkRegion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::MenuBar => "menu_bar",
+            Self::Toolbar => "toolbar",
+            Self::Sheet => "sheet",
+            Self::Page => "page",
+        }
+    }
+
+    /// The region of a node with `role` inside `self`.
+    fn enter(self, role: &str, in_web_content: bool) -> Self {
+        match role {
+            _ if in_web_content => Self::Page,
+            "AXMenuBar" => Self::MenuBar,
+            "AXToolbar" => Self::Toolbar,
+            "AXSheet" => Self::Sheet,
+            _ => self,
+        }
+    }
+}
+
+/// Why a walk did not list everything, most telling first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GapReason {
+    NodeBudget,
+    Timeout,
+    MaxDepth,
+    /// The application gave no answer about a node.
+    NodeUnanswered,
+    /// A node's child list could not be read: it is not a leaf.
+    ChildrenUnreadable,
+    /// A node's actions could not be read, so it may be missing from the
+    /// addressable elements.
+    ActionsUnreadable,
+    /// A closed menu of the menu bar, left closed on purpose.
+    MenusCollapsed,
+}
+
+impl GapReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeBudget => "node_budget",
+            Self::Timeout => "timeout",
+            Self::MaxDepth => "max_depth",
+            Self::NodeUnanswered => "unanswered",
+            Self::ChildrenUnreadable => "children_unreadable",
+            Self::ActionsUnreadable => "actions_unreadable",
+            Self::MenusCollapsed => "menus_collapsed",
+        }
+    }
+}
+
+/// Everything a walk left out, by reason and region. Empty means every node
+/// under the walked roots was read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalkGaps {
+    region: WalkRegion,
+    pub found: Vec<(GapReason, WalkRegion, usize)>,
+}
+
+impl WalkGaps {
+    fn note(&mut self, reason: GapReason) {
+        let region = self.region;
+        match self
+            .found
+            .iter_mut()
+            .find(|(r, at, _)| *r == reason && *at == region)
+        {
+            Some((_, _, count)) => *count += 1,
+            None => {
+                self.found.push((reason, region, 1));
+                self.found.sort_by_key(|(reason, _, _)| *reason);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+}
+
 pub struct TreeWalkResult {
     pub tree_markdown: String,
     pub nodes: Vec<AXNode>,
@@ -231,6 +325,8 @@ pub struct TreeWalkResult {
     pub truncated: bool,
     /// True when nodes past `max_depth` were omitted, independently of budget `truncated`.
     pub depth_truncated: bool,
+    /// What the walk left out and where (see [`WalkGaps`]).
+    pub gaps: WalkGaps,
     /// Why and where the walk stopped (see [`cua_driver_core::walk_budget`]).
     pub walk: WalkOutcome,
     /// Whether the requested `window_id` actually resolved to an AX surface,
@@ -362,7 +458,7 @@ fn walk_tree_with_web_content(
     let mut nodes: Vec<AXNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
     let mut index_counter = 0usize;
-    let mut depth_truncated = false;
+    let mut gaps = WalkGaps::default();
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
 
@@ -374,6 +470,7 @@ fn walk_tree_with_web_content(
                 nodes,
                 truncated: false,
                 depth_truncated: false,
+                gaps,
                 walk: budget.outcome(),
                 // No application AX element at all, so a requested window
                 // certainly did not resolve.
@@ -468,7 +565,7 @@ fn walk_tree_with_web_content(
                 &mut lines,
                 &mut index_counter,
                 &mut budget,
-                &mut depth_truncated,
+                &mut gaps,
                 max_depth,
                 include_web_content,
             );
@@ -498,7 +595,11 @@ fn walk_tree_with_web_content(
         tree_markdown,
         nodes,
         truncated: walk.truncated(),
-        depth_truncated,
+        depth_truncated: gaps
+            .found
+            .iter()
+            .any(|(reason, _, _)| *reason == GapReason::MaxDepth),
+        gaps,
         walk,
         window_scope,
         ax_enumeration,
@@ -703,17 +804,55 @@ unsafe fn walk_element(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     budget: &mut WalkBudget,
-    depth_truncated: &mut bool,
+    gaps: &mut WalkGaps,
+    max_depth: usize,
+    include_web_content: bool,
+) {
+    let outer_region = gaps.region;
+    walk_node(
+        element,
+        depth,
+        walk_depth,
+        parent_index,
+        in_web_content,
+        nodes,
+        lines,
+        counter,
+        budget,
+        gaps,
+        max_depth,
+        include_web_content,
+    );
+    gaps.region = outer_region;
+}
+
+/// [`walk_element`]'s body; it may leave `gaps.region` on the node's own.
+#[allow(clippy::too_many_arguments)]
+unsafe fn walk_node(
+    element: AXUIElementRef,
+    depth: usize,
+    walk_depth: usize,
+    parent_index: Option<usize>,
+    in_web_content: bool,
+    nodes: &mut Vec<AXNode>,
+    lines: &mut Vec<(usize, String)>,
+    counter: &mut usize,
+    budget: &mut WalkBudget,
+    gaps: &mut WalkGaps,
     max_depth: usize,
     include_web_content: bool,
 ) {
     if walk_depth > max_depth {
-        *depth_truncated = true;
+        gaps.note(GapReason::MaxDepth);
         return;
     }
     // Node and time budget: a refused node is counted as discovered but not
     // visited, and the walk unwinds with the partial tree it has.
     if !budget.admit() {
+        gaps.note(match budget.outcome().stop {
+            Some(WalkStop::NodeBudget) => GapReason::NodeBudget,
+            _ => GapReason::Timeout,
+        });
         return;
     }
 
@@ -732,6 +871,13 @@ unsafe fn walk_element(
     if in_web_content && !include_web_content {
         return;
     }
+    gaps.region = gaps.region.enter(&role, in_web_content);
+    // Without its subrole a password field reads as a plain one. Elsewhere a
+    // failed subrole hides nothing: Finder's toolbar group always fails it.
+    let unanswered = attrs.unanswered();
+    if unanswered || (is_text_entry_role(&role) && attrs.attribute_failed(NodeAttr::Subrole)) {
+        gaps.note(GapReason::NodeUnanswered);
+    }
 
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
     // the Swift reference: title → "title", description → (description).
@@ -741,7 +887,17 @@ unsafe fn walk_element(
     let title = attrs.string(NodeAttr::Title);
     // Read AXValue once with enough type information to preserve the existing
     // string-only markdown while also exposing numeric/boolean control state.
-    let copied_value = attrs.stringish(NodeAttr::Value);
+    // A node whose role failed could be a password field too.
+    let secrecy = field_secrecy(if unanswered { "" } else { &role }, || {
+        if attrs.attribute_failed(NodeAttr::Subrole) {
+            Err(())
+        } else {
+            Ok(attrs.string(NodeAttr::Subrole))
+        }
+    });
+    let copied_value = attrs
+        .stringish(NodeAttr::Value)
+        .and_then(|copied| secrecy.publish(copied));
     let value = copied_value
         .as_ref()
         .and_then(|copied| copied.string_value.clone());
@@ -760,8 +916,11 @@ unsafe fn walk_element(
         // Still recurse — children may be interesting. Layout containers
         // collapse, so children inherit the parent's depth AND the same
         // parent_index (no actionable node was emitted here).
-        let children = attrs.children();
+        let (children, unread) = read_children(&attrs, gaps);
         drop(attrs);
+        if unread {
+            lines.push((depth, format!("- {role} {CHILDREN_UNREAD_NOTE}")));
+        }
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
             budget.release(shares.of(position));
@@ -775,7 +934,7 @@ unsafe fn walk_element(
                 lines,
                 counter,
                 budget,
-                depth_truncated,
+                gaps,
                 max_depth,
                 include_web_content,
             );
@@ -788,7 +947,12 @@ unsafe fn walk_element(
     let advertised = layout_group_actions(
         &role,
         named,
-        super::actions::split(copy_action_names(element)),
+        super::actions::split(copy_action_names_checked(element).unwrap_or_else(|error| {
+            if actions_unread(&role, error) {
+                gaps.note(GapReason::ActionsUnreadable);
+            }
+            Vec::new()
+        })),
     );
 
     // Some native controls expose no AX action names but do expose a writable
@@ -835,8 +999,11 @@ unsafe fn walk_element(
         } else {
             (depth + 1, walk_depth + 1)
         };
-        let children = attrs.children();
+        let (children, unread) = read_children(&attrs, gaps);
         drop(attrs);
+        if unread {
+            lines.push((depth, format!("- {role} {CHILDREN_UNREAD_NOTE}")));
+        }
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
             budget.release(shares.of(position));
@@ -850,7 +1017,7 @@ unsafe fn walk_element(
                 lines,
                 counter,
                 budget,
-                depth_truncated,
+                gaps,
                 max_depth,
                 include_web_content,
             );
@@ -872,6 +1039,7 @@ unsafe fn walk_element(
             .filter(|v| !v.is_empty()),
         value_description: attrs
             .string(NodeAttr::ValueDescription)
+            .filter(|_| secrecy == Secrecy::Open)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty()),
         min_value: attrs.number(NodeAttr::MinValue),
@@ -883,6 +1051,10 @@ unsafe fn walk_element(
                 .url(NodeAttr::Url)
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
+        } else if role == "AXWindow" {
+            // The document the window shows. An app that has none, or does
+            // not answer, simply leaves it out.
+            copy_string_attr(element, "AXDocument").filter(|v| !v.trim().is_empty())
         } else {
             None
         },
@@ -990,11 +1162,16 @@ unsafe fn walk_element(
     lines.push((depth, line));
     nodes.push(node);
     if collapse_here {
+        gaps.note(GapReason::MenusCollapsed);
         return;
     }
 
-    let children = attrs.children();
+    let (children, unread) = read_children(&attrs, gaps);
     drop(attrs);
+    if let Some((_, line)) = lines.last_mut().filter(|_| unread) {
+        line.push(' ');
+        line.push_str(CHILDREN_UNREAD_NOTE);
+    }
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         budget.release(shares.of(position));
@@ -1008,12 +1185,92 @@ unsafe fn walk_element(
             lines,
             counter,
             budget,
-            depth_truncated,
+            gaps,
             max_depth,
             include_web_content,
         );
         CFRelease(child as CFTypeRef);
     }
+}
+
+fn is_text_entry_role(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox")
+}
+
+/// What may be said about a text field's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Secrecy {
+    Open,
+    /// A password field: only whether it holds anything.
+    Password,
+    /// The field did not say whether it is one: nothing.
+    Unknown,
+}
+
+/// Stands for the value of a filled password field. The app's own mask has
+/// one character per typed one and would give the length away.
+const PASSWORD_MARK: &str = "••••••••";
+
+fn field_secrecy(role: &str, subrole: impl FnOnce() -> Result<Option<String>, ()>) -> Secrecy {
+    if role == "AXSecureTextField" {
+        return Secrecy::Password;
+    }
+    if role.is_empty() {
+        return Secrecy::Unknown;
+    }
+    if !is_text_entry_role(role) {
+        return Secrecy::Open;
+    }
+    match subrole() {
+        Ok(Some(subrole)) if subrole == "AXSecureTextField" => Secrecy::Password,
+        Ok(_) => Secrecy::Open,
+        Err(()) => Secrecy::Unknown,
+    }
+}
+
+impl Secrecy {
+    fn publish(self, value: StringishAttrValue) -> Option<StringishAttrValue> {
+        match self {
+            Self::Open => Some(value),
+            Self::Unknown => None,
+            Self::Password => Some(StringishAttrValue {
+                string_value: value
+                    .string_value
+                    .filter(|v| !v.is_empty())
+                    .map(|_| PASSWORD_MARK.to_owned()),
+                state_value: if value.state_value.is_empty() {
+                    String::new()
+                } else {
+                    PASSWORD_MARK.to_owned()
+                },
+            }),
+        }
+    }
+}
+
+/// Whether a failed read of a node's action names may hide an element. A
+/// split view's divider always fails it in Finder and takes no press.
+fn actions_unread(role: &str, error: AXError) -> bool {
+    is_failed_read(error)
+        && error != kAXErrorActionUnsupported
+        && !(role == "AXSplitter" && error == kAXErrorFailure)
+}
+
+/// Marks a row whose child list could not be read, so it is not taken for a
+/// leaf.
+const CHILDREN_UNREAD_NOTE: &str = "(children could not be read)";
+
+/// A node's children, and whether the list could not be read; that is noted
+/// in `gaps`.
+unsafe fn read_children(
+    attrs: &NodeAttributes,
+    gaps: &mut WalkGaps,
+) -> (Vec<AXUIElementRef>, bool) {
+    let (children, failed) = attrs.children_checked();
+    if failed && !matches!(attrs, NodeAttributes::Unanswered) {
+        gaps.note(GapReason::ChildrenUnreadable);
+    }
+    (children, failed)
 }
 
 /// Most children a node holds nodes for (see [`SiblingShares`]). A pane,
@@ -1067,6 +1324,72 @@ fn is_web_content_role(role: &str) -> bool {
         .flat_map(char::to_lowercase)
         .collect::<String>();
     normalized.contains("webarea") || normalized.contains("documentweb") || normalized == "document"
+}
+
+#[cfg(test)]
+mod walk_gap_tests {
+    use super::{GapReason, WalkGaps, WalkRegion};
+
+    #[test]
+    fn gaps_are_counted_by_reason_and_region() {
+        let mut gaps = WalkGaps::default();
+        assert!(gaps.is_empty());
+        gaps.region = WalkRegion::MenuBar;
+        gaps.note(GapReason::MenusCollapsed);
+        gaps.note(GapReason::MenusCollapsed);
+        gaps.region = WalkRegion::Page;
+        gaps.note(GapReason::NodeBudget);
+        assert_eq!(
+            gaps.found,
+            [
+                (GapReason::NodeBudget, WalkRegion::Page, 1),
+                (GapReason::MenusCollapsed, WalkRegion::MenuBar, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_dividers_plain_failure_is_no_gap() {
+        use super::{actions_unread, kAXErrorCannotComplete, kAXErrorFailure, kAXErrorNoValue};
+        assert!(!actions_unread("AXSplitter", kAXErrorFailure));
+        assert!(actions_unread("AXSplitter", kAXErrorCannotComplete));
+        assert!(actions_unread("AXButton", kAXErrorFailure));
+        assert!(!actions_unread("AXButton", kAXErrorNoValue));
+    }
+
+    #[test]
+    fn a_password_never_shows_its_value_or_length() {
+        use super::{field_secrecy, Secrecy, StringishAttrValue, PASSWORD_MARK};
+        let copied = |text: &str| StringishAttrValue {
+            string_value: Some(text.to_owned()),
+            state_value: text.to_owned(),
+        };
+        let secure = field_secrecy("AXTextField", || Ok(Some("AXSecureTextField".into())));
+        assert_eq!(secure, Secrecy::Password);
+        for text in ["•••", "plain"] {
+            let shown = secure.publish(copied(text)).unwrap();
+            assert_eq!(shown.string_value.as_deref(), Some(PASSWORD_MARK));
+            assert_eq!(shown.state_value, PASSWORD_MARK);
+        }
+        let empty = secure.publish(copied("")).unwrap();
+        assert_eq!((empty.string_value, empty.state_value.as_str()), (None, ""));
+        let unread = field_secrecy("AXTextArea", || Err(()));
+        assert!(unread.publish(copied("plain")).is_none());
+        assert_eq!(field_secrecy("", || Ok(None)), Secrecy::Unknown);
+        let search = field_secrecy("AXTextField", || Ok(Some("AXSearchField".into())));
+        assert_eq!(search.publish(copied("find")).unwrap().state_value, "find");
+        assert_eq!(
+            field_secrecy("AXButton", || panic!("not read")),
+            Secrecy::Open
+        );
+    }
+
+    #[test]
+    fn a_region_holds_for_everything_under_it() {
+        let toolbar = WalkRegion::Window.enter("AXToolbar", false);
+        assert_eq!(toolbar.enter("AXButton", false), WalkRegion::Toolbar);
+        assert_eq!(toolbar.enter("AXWebArea", true), WalkRegion::Page);
+    }
 }
 
 #[cfg(test)]
