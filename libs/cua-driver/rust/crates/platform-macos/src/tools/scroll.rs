@@ -122,6 +122,7 @@ fn def() -> &'static ToolDef {
                 "x": { "type": "number", "description": "Window-local screenshot X (get_window_state PNG). With y, wheel-scrolls at that point; needs window_id." },
                 "y": { "type": "number", "description": "Window-local screenshot Y." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\")." },
+                "reveal_only": { "type": "boolean", "description": "With element_token: only ask the app to scroll that element into view, then report, as JSON after \"reveal: \" in the evidence detail, `rect_before`, `rect` (global points, null if unknown), `settled` and `in_view` (null if unknown). No wheel, key or focus change; direction, by and amount are ignored. If in_view is not true, read the window. Refused as `reveal_unavailable` where the element does not offer it: use the wheel. Default false." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land.")
             },
             "additionalProperties": false
@@ -141,6 +142,10 @@ impl Tool for ScrollTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        let reveal_only = match super::reveal_only::requested(&args) {
+            Ok(reveal_only) => reveal_only,
+            Err(refusal) => return refusal,
+        };
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -221,6 +226,9 @@ impl Tool for ScrollTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        if reveal_only {
+            return super::reveal_only::invoke(pid, window_id, pre_focus_guard).await;
+        }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;

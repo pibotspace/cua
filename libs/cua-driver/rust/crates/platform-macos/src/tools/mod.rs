@@ -21,6 +21,7 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod press_key;
+mod reveal_only;
 mod right_click;
 mod scroll;
 mod set_value;

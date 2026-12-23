@@ -975,6 +975,16 @@ and were not read, so never conclude that one is missing. Scroll, or pass
 `query`, which still searches every row. A list that does not report the rows
 in view (`AXVisibleRows`) is read as before.
 
+`scroll` with `reveal_only:true` and an `element_token` asks the app to scroll
+that element into view, without the wheel, keys or a focus change. The evidence
+detail of the result is `reveal: ` and a JSON object with `rect_before`,
+`rect`, `settled` and `in_view`. It says what was seen, not what
+the scroll caused: a page can move by itself, and a smooth scroll can start
+after the driver has stopped looking (about 0.6 s). If `in_view` is `false` or
+`null`, or `settled` is `false`, read the window before you turn the wheel. An
+element under a fixed header counts as in view. An element that does not offer
+this is refused as `reveal_unavailable`; use the wheel there.
+
 ```bash
 cua-driver invoke_menu \
   '{"pid":844,"window_id":10725,"path":["Window","Move & Resize","Left"]}'

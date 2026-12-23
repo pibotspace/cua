@@ -321,6 +321,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["reveal_unavailable"],
+        build: |c| {
+            RecoveryHint::new(
+                "This element cannot scroll itself into view, so nothing was sent. Scroll its list or page \
+                 with x,y instead.",
+            )
+            .call(c.read_window())
+        },
+    },
+    Rule {
         codes: &["element_not_visible", "element_bounds_unavailable"],
         build: |c| {
             RecoveryHint::new(
