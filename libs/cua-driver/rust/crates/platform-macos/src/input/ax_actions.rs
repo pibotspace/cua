@@ -4,7 +4,11 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
-use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
+use core_foundation::array::CFArray;
+use core_foundation::base::{
+    CFEqual, CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef, TCFType,
+};
+use core_foundation::string::CFString;
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -123,6 +127,279 @@ impl SelectionReadback {
                 .iter()
                 .all(|&peer| unsafe { copy_bool_attr(peer, "AXSelected") } == Some(true));
         Some((target_selected, peers_preserved))
+    }
+}
+
+/// An element this module holds a reference to.
+struct Held(AXUIElementRef);
+
+impl Held {
+    unsafe fn retain(element: AXUIElementRef) -> Self {
+        CFRetain(element as CFTypeRef);
+        Self(element)
+    }
+
+    fn is(&self, other: &Held) -> bool {
+        unsafe { CFEqual(self.0 as CFTypeRef, other.0 as CFTypeRef) != 0 }
+    }
+
+    fn attr(&self, name: &str) -> Option<Held> {
+        unsafe { copy_element_attr(self.0, name) }.map(Held)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        unsafe { copy_string_attr(self.0, name) }
+    }
+
+    fn elements(&self, name: &str) -> Option<Vec<Held>> {
+        use core_foundation::array::{
+            CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+        };
+        let name = CFString::new(name);
+        let mut value: CFTypeRef = std::ptr::null();
+        unsafe {
+            let error =
+                AXUIElementCopyAttributeValue(self.0, name.as_concrete_TypeRef(), &mut value);
+            if error != kAXErrorSuccess || value.is_null() {
+                return None;
+            }
+            let held = (CFGetTypeID(value) == CFArrayGetTypeID()).then(|| {
+                let array = value as CFArrayRef;
+                (0..CFArrayGetCount(array))
+                    .map(|index| Held::retain(CFArrayGetValueAtIndex(array, index) as _))
+                    .collect()
+            });
+            CFRelease(value);
+            held
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0 as CFTypeRef) };
+    }
+}
+
+/// How [`select_exactly`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetSelection {
+    /// Nothing was written.
+    Refused(&'static str),
+    /// Exactly the wanted items are selected and the window shows the same
+    /// place as before.
+    Exact { rows: usize },
+    /// The write went out and the read-back differs.
+    Differs {
+        wanted: usize,
+        selected: usize,
+        others: usize,
+        moved: bool,
+    },
+}
+
+/// One selectable item, the list that directly holds it, and the list whose
+/// selection it belongs to with the attribute that carries it.
+struct SelectableItem {
+    item: Held,
+    list: Held,
+    owner: Held,
+    attribute: &'static str,
+}
+
+/// Find the item at or above `element`. A table or outline holds its rows'
+/// selection itself. An icon view nests a section inside the list that holds
+/// it.
+fn selectable_item(element: AXUIElementRef) -> Result<SelectableItem, &'static str> {
+    let settable =
+        |of: &Held, name: &str| unsafe { crate::ax::bindings::is_attribute_settable(of.0, name) };
+    let mut item = unsafe { Held::retain(element) };
+    for _ in 0..MAX_SELECTION_ANCESTORS {
+        let Some(list) = item.attr("AXParent") else {
+            break;
+        };
+        match list.text("AXRole").as_deref() {
+            Some("AXWebArea") => return Err("the element is in a web page"),
+            Some("AXOutline" | "AXTable") if item.text("AXRole").as_deref() == Some("AXRow") => {
+                if !settable(&list, "AXSelectedRows") {
+                    return Err("the list does not let its selection be set");
+                }
+                let owner = unsafe { Held::retain(list.0) };
+                return Ok(SelectableItem {
+                    item,
+                    list,
+                    owner,
+                    attribute: "AXSelectedRows",
+                });
+            }
+            Some("AXList") => {
+                let attribute = "AXSelectedChildren";
+                let owner = if settable(&list, attribute) {
+                    unsafe { Held::retain(list.0) }
+                } else {
+                    list.attr("AXParent")
+                        .filter(|outer| {
+                            outer.text("AXRole").as_deref() == Some("AXList")
+                                && settable(outer, attribute)
+                        })
+                        .ok_or("the list does not let its selection be set")?
+                };
+                return Ok(SelectableItem {
+                    item,
+                    list,
+                    owner,
+                    attribute,
+                });
+            }
+            _ => item = list,
+        }
+    }
+    Err("no list holds this element")
+}
+
+/// Whether `list` is a column of a column view. Selecting there navigates:
+/// the columns to its right are replaced.
+fn in_column_view(list: &Held) -> bool {
+    let mut above = list.attr("AXParent");
+    for _ in 0..MAX_SELECTION_ANCESTORS {
+        let Some(element) = above else {
+            return false;
+        };
+        if element.text("AXRole").as_deref() == Some("AXBrowser") {
+            return true;
+        }
+        above = element.attr("AXParent");
+    }
+    false
+}
+
+/// Replace the selection of the list that directly holds all `elements` with
+/// exactly those items, in one write, and read it back. Writes nothing when
+/// they are not items of one list or the list is a column view.
+pub fn select_exactly(elements: &[usize]) -> SetSelection {
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut wanted: Vec<SelectableItem> = Vec::new();
+    for &element in elements {
+        let found = match selectable_item(element as AXUIElementRef) {
+            Ok(found) => found,
+            Err(reason) => return SetSelection::Refused(reason),
+        };
+        if let Some(first) = wanted.first() {
+            if !found.list.is(&first.list) || !found.owner.is(&first.owner) {
+                return SetSelection::Refused("the elements are not in the same list");
+            }
+        }
+        if !wanted.iter().any(|other| other.item.is(&found.item)) {
+            wanted.push(found);
+        }
+    }
+    let Some(first) = wanted.first() else {
+        return SetSelection::Refused("no element was given");
+    };
+    if in_column_view(&first.owner) {
+        return SetSelection::Refused("selecting in a column view changes the folder it shows");
+    }
+    let place = |item: &SelectableItem| {
+        let window = item.owner.attr("AXWindow");
+        ["AXTitle", "AXDocument"].map(|name| window.as_ref().and_then(|w| w.text(name)))
+    };
+    let before = place(first);
+    let array = CFArray::from_CFTypes(
+        &wanted
+            .iter()
+            .map(|w| unsafe { CFType::wrap_under_get_rule(w.item.0 as CFTypeRef) })
+            .collect::<Vec<_>>(),
+    );
+    let name = CFString::new(first.attribute);
+    let _ = unsafe {
+        AXUIElementSetAttributeValue(
+            first.owner.0,
+            name.as_concrete_TypeRef(),
+            array.as_CFTypeRef(),
+        )
+    };
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        let now = first.owner.elements(first.attribute).unwrap_or_default();
+        let selected = wanted
+            .iter()
+            .filter(|w| now.iter().any(|item| item.is(&w.item)))
+            .count();
+        let moved = place(first) != before
+            || wanted.iter().any(|w| {
+                !w.item
+                    .attr("AXParent")
+                    .is_some_and(|parent| parent.is(&w.list))
+            });
+        if selected == wanted.len() && now.len() == selected && !moved {
+            return SetSelection::Exact { rows: selected };
+        }
+        if std::time::Instant::now() >= deadline {
+            return SetSelection::Differs {
+                wanted: wanted.len(),
+                selected,
+                others: now.len() - selected,
+                moved,
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Whether an item offers opening as an action of its own, as a file in a
+/// Finder window does: on the item (icon view) or on its name field (list
+/// view). A single click on it only selects it. Any other item may act on a
+/// click, so selecting it is no stand-in for one. A cell that opens is not
+/// enough: the rows of Finder's sidebar have one, and a click there navigates.
+fn opens_separately(item: &Held) -> bool {
+    const MOST_CHILDREN: usize = 12;
+    let opens = |element: &Held| {
+        unsafe { copy_action_names(element.0) }
+            .iter()
+            .any(|action| action == "AXOpen")
+    };
+    if opens(item) {
+        return true;
+    }
+    let children = |of: &Held| {
+        let mut children = of.elements("AXChildren").unwrap_or_default();
+        children.truncate(MOST_CHILDREN);
+        children
+    };
+    let name_opens =
+        |element: &Held| element.text("AXRole").as_deref() == Some("AXTextField") && opens(element);
+    children(item)
+        .iter()
+        .any(|child| name_opens(child) || children(child).iter().any(name_opens))
+}
+
+/// Select the file at or above `element_ptr` alone, as a plain click on it
+/// would. False when it is no such item, or the read-back does not show
+/// exactly that item selected; the caller then still has to deliver a click.
+pub fn select_only_file_item(element_ptr: usize) -> bool {
+    let Ok(found) = selectable_item(element_ptr as AXUIElementRef) else {
+        return false;
+    };
+    opens_separately(&found.item)
+        && matches!(select_exactly(&[element_ptr]), SetSelection::Exact { .. })
+}
+
+/// The element that held an app's keyboard focus at one moment.
+pub struct FocusedElement(Option<Held>);
+
+impl FocusedElement {
+    pub fn read(pid: i32) -> Self {
+        Self(unsafe { focused_element_of_pid(pid) }.map(Held))
+    }
+
+    /// Whether the focus is where it was: on the same element, or still on
+    /// none that the app names.
+    pub fn is_current(&self, pid: i32) -> bool {
+        match (&self.0, Self::read(pid).0) {
+            (Some(before), Some(now)) => before.is(&now),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 

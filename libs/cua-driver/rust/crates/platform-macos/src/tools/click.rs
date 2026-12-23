@@ -360,6 +360,40 @@ fn hit_test_acts_on(
     focus_only || (!in_web_content() && advertised().iter().any(|action| action == "AXPress"))
 }
 
+/// Evidence that a click was carried out by selecting the item.
+const SELECTED_NO_CLICK: &str = "selected: the item is selected; no click was delivered";
+
+/// Say that a click was done by selecting the item. The selection was read
+/// back, but as a click it stays unverified: the caller may have wanted more.
+/// `ActionEffect` is a closed list in the shipped clients, so the evidence
+/// says what happened.
+fn mark_selected_only(structured: &mut Value) {
+    structured["verified"] = false.into();
+    structured["effect"] = "unverifiable".into();
+    structured["evidence"] = serde_json::json!([
+        { "kind": "accessibility_readback", "detail": SELECTED_NO_CLICK }
+    ]);
+}
+
+fn selected_instead_result() -> ToolResult {
+    let mut structured = serde_json::json!({ "path": "ax" });
+    mark_selected_only(&mut structured);
+    ToolResult::text(
+        "Selected the item at that point and read it back. No click was delivered. \
+         To open it, use its open action or a double click.",
+    )
+    .with_structured(structured)
+}
+
+/// What the background pixel hit-test did to the element under the point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitTestAction {
+    Focused,
+    Pressed,
+    /// Selected alone, confirmed by reading the selection back.
+    Selected,
+}
+
 /// AX errors that AppKit apps return from a press they performed (#3835).
 /// Errors that mean the request never reached the app (illegal argument,
 /// invalid element, cannot complete, API disabled) are not among them.
@@ -599,6 +633,123 @@ async fn wait_until_frontmost(pid: i32, budget: std::time::Duration) -> bool {
     }
 }
 
+/// Most rows one call may select besides the first.
+const MAX_ALSO_SELECT: usize = 199;
+
+/// The other rows of an `also_select` call, each checked like the first.
+/// `Ok(None)` when the call has no such argument.
+fn also_select_elements(
+    state: &super::ToolState,
+    pid: i32,
+    first: Option<(usize, u32)>,
+    args: &Value,
+) -> Result<Option<Vec<crate::ax::snapshot::RetainedElement>>, ToolResult> {
+    let Some(value) = args.get("also_select") else {
+        return Ok(None);
+    };
+    let invalid = |message: &str| {
+        ToolResult::error(format!(
+            "click.also_select {message}. Nothing was selected."
+        ))
+        .with_structured(serde_json::json!({ "code": "invalid_arguments" }))
+    };
+    let tokens: Option<Vec<&str>> = value
+        .as_array()
+        .filter(|list| (1..=MAX_ALSO_SELECT).contains(&list.len()))
+        .and_then(|list| list.iter().map(Value::as_str).collect());
+    let tokens = tokens.ok_or_else(|| invalid("must be a list of 1 to 199 element_tokens"))?;
+    let Some((_, window_id)) = first else {
+        return Err(invalid("needs element_token for the first row"));
+    };
+    let snapshot_of = |token: &str| {
+        cua_driver_core::element_token::parse_token(token).map(|(snapshot, _)| snapshot)
+    };
+    let snapshot = args
+        .get("element_token")
+        .and_then(Value::as_str)
+        .and_then(snapshot_of)
+        .ok_or_else(|| invalid("needs full tokens (snapshot:row)"))?;
+    let mut elements = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if snapshot_of(token) != Some(snapshot) {
+            return Err(invalid(
+                "must name rows of the same snapshot as element_token",
+            ));
+        }
+        let mut one = args.clone();
+        one["element_token"] = token.into();
+        one["window_id"] = window_id.into();
+        let (_, _, element) = state
+            .snapshots
+            .resolve(pid, &one)?
+            .into_parts(Some(u64::from(window_id)));
+        elements.push(element.ok_or_else(|| invalid("holds a token that names no row"))?);
+    }
+    Ok(Some(elements))
+}
+
+/// The result of selecting several rows together.
+fn set_selection_result(
+    pid: i32,
+    window_id: u32,
+    outcome: &crate::input::ax_actions::SetSelection,
+) -> ToolResult {
+    use crate::input::ax_actions::SetSelection;
+    match *outcome {
+        SetSelection::Refused(reason) => super::background_refusal_result(
+            pid,
+            window_id,
+            &cua_driver_core::background_input::BackgroundRefusal {
+                code: "selection_unsupported",
+                reason: format!("{reason}; nothing was selected"),
+                advice: None,
+            },
+        ),
+        SetSelection::Exact { rows } => {
+            let mut structured = ax_click_structured(
+                "ax",
+                true,
+                None,
+                &crate::window_change_detector::Changes::no_change(),
+            );
+            structured["selected_count"] = rows.into();
+            // Published as the action's delivered count.
+            structured["delivered_chars"] = rows.into();
+            ToolResult::text(format!(
+                "✅ Selected exactly {rows} rows; confirmed by reading the selection back."
+            ))
+            .with_structured(structured)
+        }
+        SetSelection::Differs {
+            wanted,
+            selected,
+            others,
+            moved,
+        } => {
+            let place = if moved {
+                " The window no longer shows the same place."
+            } else {
+                ""
+            };
+            ToolResult::error(format!(
+                "Selection differs from the request: {selected} of {wanted} rows are selected, \
+                 with {others} others.{place} Read the window before acting on the selection."
+            ))
+            .with_structured(serde_json::json!({
+                "code": "selection_incomplete",
+                "path": "ax",
+                "effect": if selected > 0 { "partial" } else { "unverifiable" },
+                // The action record publishes this as the delivered count.
+                "delivered_chars": selected,
+                "requested_count": wanted,
+                "selected_count": selected,
+                "other_selected_count": others,
+                "window_moved": moved,
+            }))
+        }
+    }
+}
+
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "click".into(),
@@ -621,6 +772,13 @@ fn def() -> &'static ToolDef {
                 "pid":           { "type": "integer", "description": "Target process ID. Optional with element_token (it carries the pid)." },
                 "window_id":     { "type": "integer", "description": "Target window ID. Omit with element_token." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "also_select": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": MAX_ALSO_SELECT,
+                    "description": "More element_tokens from the same snapshot as element_token: select exactly these rows together, replacing the selection. Background, one list, not a column view. Confirmed only when the read-back shows exactly those rows."
+                },
                 "capture_id": { "type": "string", "description": "Optional capture ID from get_window_state or get_desktop_state. With x,y it is consumed atomically; stale or mismatched captures are refused." },
                 "x":             { "type": "number",  "description": "X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target)." },
                 "y":             { "type": "number",  "description": "Y in screenshot pixels from the image selected by target." },
@@ -908,6 +1066,27 @@ impl ClickTool {
             }));
         }
 
+        let also_select =
+            match also_select_elements(&self.state, pid, element_index.zip(window_id), &args) {
+                Ok(elements) => elements,
+                Err(refusal) => return refusal,
+            };
+        if also_select.is_some()
+            && (delivery_mode.is_foreground()
+                || button_str != "left"
+                || action != "press"
+                || count != 1
+                || x.is_some()
+                || y.is_some()
+                || !modifiers.is_empty())
+        {
+            return ToolResult::error(
+                "click.also_select is a plain background left click on element_token: no x, y, \
+                 modifier, count, other button or other action. Nothing was selected.",
+            )
+            .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
+        }
+
         if let (Some(idx), Some(wid), Some(element_guard)) =
             (element_index, window_id, element_guard)
         {
@@ -971,6 +1150,35 @@ impl ClickTool {
                     .unwrap_or(false);
             if !admitted {
                 return sheet_refusal();
+            }
+
+            if let Some(others) = also_select {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let rows: Vec<_> = std::iter::once(element_guard).chain(others).collect();
+                    // Checked for every row right before the one write.
+                    for row in &rows {
+                        ensure_observed_identity(row)?;
+                        ensure_sheet_target(row)?;
+                        // SAFETY: a RetainedElement holds a +1 reference on a live element.
+                        let window = unsafe {
+                            crate::ax::exact_target::element_window_id(row.as_ptr() as _)
+                        };
+                        if !window.is_some_and(|window| window.is(wid)) {
+                            return Err(ObservedIdentityChanged.into());
+                        }
+                    }
+                    let elements: Vec<usize> = rows.iter().map(|row| row.as_ptr()).collect();
+                    Ok::<_, anyhow::Error>(crate::input::ax_actions::select_exactly(&elements))
+                })
+                .await;
+                return match outcome {
+                    Ok(Ok(outcome)) => set_selection_result(pid, wid, &outcome),
+                    Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => {
+                        sheet_refusal()
+                    }
+                    Ok(Err(_)) => identity_refusal(),
+                    Err(e) => ToolResult::error(format!("Task error: {e}")),
+                };
             }
 
             // Surface 5: button=right on the AX path → AXShowMenu (the same surface
@@ -1337,6 +1545,7 @@ impl ClickTool {
                         needs_webkit_delay,
                         selection_verified,
                         selection_via_pixel,
+                        selected_only,
                         ..
                     },
                     suspicion,
@@ -1374,8 +1583,11 @@ impl ClickTool {
                     } else {
                         "ax"
                     };
-                    let structured =
+                    let mut structured =
                         ax_click_structured(path, selection_verified, suspicion, &changes);
+                    if selected_only {
+                        mark_selected_only(&mut structured);
+                    }
                     ToolResult::text(msg).with_structured(structured)
                 }
                 Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => sheet_refusal(),
@@ -1649,7 +1861,7 @@ impl ClickTool {
                 let focus_only = action == "focus";
                 let ax_result = tokio::task::spawn_blocking(move || unsafe {
                     let Some(element) = element_at_screen_position(pid, screen_x, screen_y) else {
-                        return Ok::<bool, anyhow::Error>(false);
+                        return Ok::<Option<HitTestAction>, anyhow::Error>(None);
                     };
                     // The pid-scoped hit-test can resolve an element from a
                     // same-process sibling overlapping the requested point.
@@ -1660,20 +1872,25 @@ impl ClickTool {
                         .is_some_and(|window| window.is(hit_test_wid))
                     {
                         CFRelease(element as _);
-                        return Ok(false);
+                        return Ok(None);
                     }
+                    let in_web_content = !focus_only
+                        && (copy_string_attr(element, "AXRole").as_deref() == Some("AXWebArea")
+                            || ancestor_roles(element)
+                                .iter()
+                                .any(|role| role == "AXWebArea"));
                     if !hit_test_acts_on(
                         focus_only,
-                        || {
-                            copy_string_attr(element, "AXRole").as_deref() == Some("AXWebArea")
-                                || ancestor_roles(element)
-                                    .iter()
-                                    .any(|role| role == "AXWebArea")
-                        },
+                        || in_web_content,
                         || crate::ax::bindings::copy_action_names(element),
                     ) {
+                        // A file in a list takes no press, and a routed click
+                        // on it costs a key-window handover. A click there
+                        // only selects, so select it, and say so below.
+                        let selected = !in_web_content
+                            && crate::input::ax_actions::select_only_file_item(element as usize);
                         CFRelease(element as _);
-                        return Ok(false);
+                        return Ok(selected.then_some(HitTestAction::Selected));
                     }
                     let delivered = if focus_only {
                         crate::input::ax_actions::focus_element(element as usize).is_ok()
@@ -1683,11 +1900,15 @@ impl ClickTool {
                             == kAXErrorSuccess
                     };
                     CFRelease(element as _);
-                    Ok(delivered)
+                    Ok(delivered.then_some(if focus_only {
+                        HitTestAction::Focused
+                    } else {
+                        HitTestAction::Pressed
+                    }))
                 })
                 .await;
                 match ax_result {
-                    Ok(Ok(true)) => {
+                    Ok(Ok(Some(acted))) => {
                         crate::cursor::overlay::send_command(
                             cursor_key.clone(),
                             cursor_overlay::OverlayCommand::ClickPulse {
@@ -1695,6 +1916,9 @@ impl ClickTool {
                                 y: screen_y,
                             },
                         );
+                        if acted == HitTestAction::Selected {
+                            return selected_instead_result();
+                        }
                         let label = if focus_only { "focused" } else { "pressed" };
                         return ToolResult::text(format!(
                             "✅ PX hit-test {label} the background element via AX."
@@ -1706,7 +1930,7 @@ impl ClickTool {
                             &crate::window_change_detector::Changes::no_change(),
                         ));
                     }
-                    Ok(Ok(false)) if focus_only => {
+                    Ok(Ok(None)) if focus_only => {
                         return ToolResult::error(
                             "Background PX focus is unavailable at the requested point.".to_owned(),
                         )
@@ -2054,6 +2278,8 @@ struct AxClickOutcome {
     unadvertised: bool,
     selection_verified: bool,
     selection_via_pixel: bool,
+    /// Done by selecting the item: no click was delivered.
+    selected_only: bool,
     /// The browser window of a background web press, read just before it.
     page: Option<crate::ax::web_effect::PageProbe>,
     pressed_at: std::time::Instant,
@@ -2067,8 +2293,17 @@ impl AxClickOutcome {
             unadvertised: false,
             selection_verified: true,
             selection_via_pixel,
+            selected_only: false,
             page: None,
             pressed_at: std::time::Instant::now(),
+        }
+    }
+
+    /// The item was selected in place of a click, and read back.
+    fn selected(summary: String) -> Self {
+        Self {
+            selected_only: true,
+            ..Self::verified(summary, false)
         }
     }
 
@@ -2314,6 +2549,7 @@ fn focus_text_entry(
         unadvertised: false,
         selection_verified: false,
         selection_via_pixel: true,
+        selected_only: false,
         page: None,
         pressed_at: std::time::Instant::now(),
     })
@@ -2369,13 +2605,10 @@ fn perform_ax_click(
             if let Some(selected_role) =
                 crate::input::ax_actions::select_nearest_container(element_ptr)
             {
-                return Ok(AxClickOutcome::verified(
-                    format!(
-                        "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\"; \
-                         confirmed AXSelected=true."
-                    ),
-                    false,
-                ));
+                return Ok(AxClickOutcome::selected(format!(
+                    "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\"; \
+                         confirmed AXSelected=true. No click was delivered."
+                )));
             }
         }
 
@@ -2528,6 +2761,7 @@ fn perform_ax_click(
                 unadvertised: false,
                 selection_verified: false,
                 selection_via_pixel: false,
+                selected_only: false,
                 page: None,
                 pressed_at,
             });
@@ -2559,13 +2793,10 @@ fn perform_ax_click(
             if let Some(selected_role) =
                 crate::input::ax_actions::select_nearest_container(element_ptr)
             {
-                return Ok(AxClickOutcome::verified(
-                    format!(
+                return Ok(AxClickOutcome::selected(format!(
                         "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\" \
-                         after AXPress returned {err}; confirmed AXSelected=true."
-                    ),
-                    false,
-                ));
+                         after AXPress returned {err}; confirmed AXSelected=true. No click was delivered."
+                    )));
             }
         }
         anyhow::bail!("AXUIElementPerformAction({ax_action}) returned {err}");
@@ -2670,6 +2901,7 @@ fn perform_ax_click(
         unadvertised,
         selection_verified: menu_opened == Some(true),
         selection_via_pixel: false,
+        selected_only: false,
         page,
         pressed_at,
     })
@@ -2904,6 +3136,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_selection_in_place_of_a_click_is_never_a_confirmed_click() {
+        let mut token_path = super::ax_click_structured(
+            "ax",
+            true,
+            None,
+            &crate::window_change_detector::Changes::no_change(),
+        );
+        super::mark_selected_only(&mut token_path);
+        let at_point = super::selected_instead_result();
+        for structured in [&token_path, at_point.structured_content.as_ref().unwrap()] {
+            assert_eq!(structured["effect"], "unverifiable");
+            assert_eq!(structured["verified"], false);
+            assert_eq!(
+                structured["evidence"][0]["detail"],
+                super::SELECTED_NO_CLICK
+            );
+        }
+    }
+
+    #[test]
     fn middle_click_result_reports_dispatch_without_verifying_focus_or_effect() {
         for (delivery, path, label) in [
             (
@@ -3089,6 +3341,7 @@ mod tests {
             unadvertised,
             selection_verified,
             selection_via_pixel: false,
+            selected_only: false,
             page: None,
             pressed_at: std::time::Instant::now(),
         };
