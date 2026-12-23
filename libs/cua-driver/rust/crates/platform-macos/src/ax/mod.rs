@@ -29,6 +29,7 @@ pub(crate) mod main_thread;
 pub mod reveal_scroll;
 pub mod snapshot;
 pub mod tree;
+pub mod visible_rows;
 pub(crate) mod web_effect;
 pub mod window_scope;
 

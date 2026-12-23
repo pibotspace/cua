@@ -967,6 +967,14 @@ A `get_window_state` read lists only the menu bar's titles and says
 `menus collapsed`; pass `query` to find an item in any menu, or run it with
 `invoke_menu`. A missed path segment lists the items at that level.
 
+With `rows_in_view_only:true`, a read of a long list or table (more than 16
+children) lists only the rows in view, and holds nodes for them before the
+sidebar and toolbar use up `max_elements`. The list's row says `21 of 300 rows
+listed`, and `incomplete` counts the others as `rows_out_of_view`: they exist
+and were not read, so never conclude that one is missing. Scroll, or pass
+`query`, which still searches every row. A list that does not report the rows
+in view (`AXVisibleRows`) is read as before.
+
 ```bash
 cua-driver invoke_menu \
   '{"pid":844,"window_id":10725,"path":["Window","Move & Resize","Left"]}'

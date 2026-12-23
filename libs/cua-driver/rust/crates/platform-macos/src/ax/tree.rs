@@ -17,6 +17,7 @@
 use super::batch::{copy_string_attrs, is_failed_read, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
+use super::visible_rows::{hold_for_rows_in_view, keep_rows_in_view};
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome, WalkStop};
@@ -271,6 +272,8 @@ pub enum GapReason {
     /// A node's actions could not be read, so it may be missing from the
     /// addressable elements.
     ActionsUnreadable,
+    /// Rows of a long list that are out of view, left out on purpose.
+    RowsOutOfView,
     /// A closed menu of the menu bar, left closed on purpose.
     MenusCollapsed,
 }
@@ -284,6 +287,7 @@ impl GapReason {
             Self::NodeUnanswered => "unanswered",
             Self::ChildrenUnreadable => "children_unreadable",
             Self::ActionsUnreadable => "actions_unreadable",
+            Self::RowsOutOfView => "rows_out_of_view",
             Self::MenusCollapsed => "menus_collapsed",
         }
     }
@@ -299,15 +303,19 @@ pub struct WalkGaps {
 
 impl WalkGaps {
     fn note(&mut self, reason: GapReason) {
+        self.note_many(reason, 1);
+    }
+
+    fn note_many(&mut self, reason: GapReason, more: usize) {
         let region = self.region;
         match self
             .found
             .iter_mut()
             .find(|(r, at, _)| *r == reason && *at == region)
         {
-            Some((_, _, count)) => *count += 1,
+            Some((_, _, count)) => *count += more,
             None => {
-                self.found.push((reason, region, 1));
+                self.found.push((reason, region, more));
                 self.found.sort_by_key(|(reason, _, _)| *reason);
             }
         }
@@ -916,14 +924,15 @@ unsafe fn walk_node(
         // Still recurse — children may be interesting. Layout containers
         // collapse, so children inherit the parent's depth AND the same
         // parent_index (no actionable node was emitted here).
-        let (children, unread) = read_children(&attrs, gaps);
+        let (children, note) = read_children(element, &role, &attrs, gaps);
         drop(attrs);
-        if unread {
-            lines.push((depth, format!("- {role} {CHILDREN_UNREAD_NOTE}")));
+        if let Some(note) = note {
+            lines.push((depth, format!("- {role} {note}")));
         }
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+        let rows = hold_for_rows_in_view(budget, &role, in_web_content, &children);
         for (position, child) in children.into_iter().enumerate() {
-            budget.release(shares.of(position));
+            budget.release(shares.of(position) + rows.get(position).copied().unwrap_or(0));
             walk_element(
                 child,
                 depth,
@@ -999,14 +1008,15 @@ unsafe fn walk_node(
         } else {
             (depth + 1, walk_depth + 1)
         };
-        let (children, unread) = read_children(&attrs, gaps);
+        let (children, note) = read_children(element, &role, &attrs, gaps);
         drop(attrs);
-        if unread {
-            lines.push((depth, format!("- {role} {CHILDREN_UNREAD_NOTE}")));
+        if let Some(note) = note {
+            lines.push((depth, format!("- {role} {note}")));
         }
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+        let rows = hold_for_rows_in_view(budget, &role, in_web_content, &children);
         for (position, child) in children.into_iter().enumerate() {
-            budget.release(shares.of(position));
+            budget.release(shares.of(position) + rows.get(position).copied().unwrap_or(0));
             walk_element(
                 child,
                 child_depth,
@@ -1166,15 +1176,16 @@ unsafe fn walk_node(
         return;
     }
 
-    let (children, unread) = read_children(&attrs, gaps);
+    let (children, note) = read_children(element, &role, &attrs, gaps);
     drop(attrs);
-    if let Some((_, line)) = lines.last_mut().filter(|_| unread) {
+    if let (Some((_, line)), Some(note)) = (lines.last_mut(), note) {
         line.push(' ');
-        line.push_str(CHILDREN_UNREAD_NOTE);
+        line.push_str(&note);
     }
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
+    let rows = hold_for_rows_in_view(budget, &role, in_web_content, &children);
     for (position, child) in children.into_iter().enumerate() {
-        budget.release(shares.of(position));
+        budget.release(shares.of(position) + rows.get(position).copied().unwrap_or(0));
         walk_element(
             child,
             depth + 1,
@@ -1260,17 +1271,26 @@ fn actions_unread(role: &str, error: AXError) -> bool {
 /// leaf.
 const CHILDREN_UNREAD_NOTE: &str = "(children could not be read)";
 
-/// A node's children, and whether the list could not be read; that is noted
-/// in `gaps`.
+/// A node's children to walk, and what its row says about those that are not
+/// among them; that is noted in `gaps` too.
 unsafe fn read_children(
+    element: AXUIElementRef,
+    role: &str,
     attrs: &NodeAttributes,
     gaps: &mut WalkGaps,
-) -> (Vec<AXUIElementRef>, bool) {
-    let (children, failed) = attrs.children_checked();
+) -> (Vec<AXUIElementRef>, Option<String>) {
+    let (mut children, failed) = attrs.children_checked();
     if failed && !matches!(attrs, NodeAttributes::Unanswered) {
         gaps.note(GapReason::ChildrenUnreadable);
     }
-    (children, failed)
+    if failed {
+        return (children, Some(CHILDREN_UNREAD_NOTE.to_owned()));
+    }
+    let left_out = keep_rows_in_view(element, role, &mut children);
+    if let Some(rows) = left_out {
+        gaps.note_many(GapReason::RowsOutOfView, rows.total - rows.read);
+    }
+    (children, left_out.map(|rows| rows.note()))
 }
 
 /// Most children a node holds nodes for (see [`SiblingShares`]). A pane,

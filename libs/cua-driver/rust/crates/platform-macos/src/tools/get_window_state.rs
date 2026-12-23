@@ -83,6 +83,10 @@ fn def() -> &'static ToolDef {
                     "minimum": 1,
                     "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with query or full_output:true); the response states when the tree was cut."
                 },
+                "rows_in_view_only": {
+                    "type": "boolean",
+                    "description": "Read only the rows in view of long lists and tables, and hold nodes for them before the sidebar and toolbar. The list's row says how many rows exist; `incomplete` counts the unread ones as rows_out_of_view. A query still searches every row. Default false."
+                },
                 "max_depth": {
                     "type": "integer",
                     "minimum": 1,
@@ -402,6 +406,10 @@ impl Tool for GetWindowStateTool {
         let collapse_menus = query.as_deref().is_none_or(|q| q.trim().is_empty())
             && !view.full_output
             && !observation_only;
+        // A query looks for a row wherever it is, so it still reads them all.
+        let rows_in_view_only = args.get("rows_in_view_only").and_then(|v| v.as_bool())
+            == Some(true)
+            && query.as_deref().is_none_or(|q| q.trim().is_empty());
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -415,7 +423,7 @@ impl Tool for GetWindowStateTool {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
+                let walk = || {
                     crate::ax::tree::walk_tree_budgeted(
                         pid,
                         Some(window_id),
@@ -423,7 +431,11 @@ impl Tool for GetWindowStateTool {
                         max_depth,
                         cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
                     )
-                });
+                };
+                let tree =
+                    crate::ax::visible_rows::with_rows_in_view_only(rows_in_view_only, || {
+                        crate::ax::tree::with_menus_collapsed(collapse_menus, walk)
+                    });
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
             });

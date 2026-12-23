@@ -128,12 +128,15 @@ impl WalkBudget {
     /// walking it, so a deep early sibling cannot use up the nodes the later
     /// siblings need to be listed at all.
     pub fn reserve(&mut self, count: usize) -> usize {
-        let free = self
-            .max_elements
-            .saturating_sub(self.visited + self.reserved);
-        let held = count.min(free);
+        let held = count.min(self.free());
         self.reserved += held;
         held
+    }
+
+    /// Nodes neither visited nor held.
+    pub fn free(&self) -> usize {
+        self.max_elements
+            .saturating_sub(self.visited + self.reserved)
     }
 
     /// Return `count` nodes held by [`WalkBudget::reserve`] to the budget.

@@ -823,6 +823,27 @@ unsafe fn retained_elements(value: CFTypeRef) -> Result<Vec<AXUIElementRef>, AXE
         .collect())
 }
 
+/// Copy an attribute that holds a list of elements.
+///
+/// # Safety
+///
+/// `element` must be valid, and the caller must release every returned element.
+pub unsafe fn copy_elements_attr(
+    element: AXUIElementRef,
+    attribute: &str,
+) -> Result<Vec<AXUIElementRef>, AXError> {
+    let attr = CFStr::new(attribute);
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    if value.is_null() {
+        return Err(kAXErrorNoValue);
+    }
+    retained_elements(value)
+}
+
 /// Copy an AX element-valued attribute. The returned element is retained and
 /// must be released by the caller.
 ///
