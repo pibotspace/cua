@@ -31,6 +31,11 @@ impl HotkeyTool {
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+/// The inline editor that held the keyboard closed before the chord went out.
+#[derive(Debug, thiserror::Error)]
+#[error("the window no longer holds the keyboard, so no key was sent")]
+struct EditorClosed;
+
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "hotkey".into(),
@@ -564,6 +569,12 @@ impl Tool for HotkeyTool {
             }
         };
 
+        // An inline editor can close before the chord goes out.
+        let editor_window = window_id.filter(|_| {
+            key_scope
+                .as_ref()
+                .is_some_and(|scope| scope.is_inline_editor())
+        });
         let _hold_key_scope = &key_scope;
 
         // A focus click already moved the cursor. Otherwise place a named
@@ -608,6 +619,11 @@ impl Tool for HotkeyTool {
                 tokio::task::spawn_blocking(move || {
                     let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                    if editor_window
+                        .is_some_and(|wid| !crate::input::skylight::keys_reach_window(pid, wid))
+                    {
+                        return Err(EditorClosed.into());
+                    }
                     match (fg, coordinate_focus, window_id, element_ptr) {
                         // Chrome's native omnibox and Chromium/Electron inputs
                         // require a genuine foreground HID chord. Keep the exact
@@ -675,6 +691,15 @@ impl Tool for HotkeyTool {
         let changes = super::finish_window_observation(snapshot).await;
 
         match result {
+            Ok(Err(error)) if error.is::<EditorClosed>() => super::background_refusal_result(
+                pid,
+                editor_window.unwrap_or_default(),
+                &cua_driver_core::background_input::BackgroundRefusal {
+                    code: super::WINDOW_NOT_KEY,
+                    reason: error.to_string(),
+                    advice: Some("foreground"),
+                },
+            ),
             Ok(Ok(())) => {
                 let label = if fg {
                     " (delivery_mode:foreground)"

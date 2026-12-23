@@ -183,7 +183,13 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
     let restored = skylight::key_window_of_pid(front)
         .is_some_and(|wid| skylight::return_key_to(front, wid))
         && skylight::front_process_pid() == Some(front);
-    if !restored {
+    // Reading the user's window can take a second when their app answers
+    // slowly; by then the user may have switched to the target themselves.
+    let still_wrong = || {
+        target_self_activated(skylight::front_process_pid(), target, front)
+            && watch.decide() == Decision::Undo
+    };
+    if !restored && still_wrong() {
         use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
         unsafe {
             if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(front)

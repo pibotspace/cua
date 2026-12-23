@@ -229,6 +229,202 @@ fn action_record(
     record.build().expect("press_key record is valid")
 }
 
+/// Most presses one call may send: about two seconds of keys.
+const MAX_REPEAT: u64 = 100;
+
+/// Why a run of presses stopped before the next key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyStop {
+    WindowLostKeyboard,
+    FocusMoved,
+    FrontAppChanged,
+    UserInput,
+}
+
+impl KeyStop {
+    fn code(self) -> &'static str {
+        match self {
+            Self::WindowLostKeyboard => "window_lost_keyboard",
+            Self::FocusMoved => "focus_moved",
+            Self::FrontAppChanged => "front_app_changed",
+            Self::UserInput => "user_input",
+        }
+    }
+}
+
+/// What is checked before a key goes out in the background.
+struct KeyWatch {
+    pid: i32,
+    window_id: u32,
+    /// Set for a run of several presses: what must stay as it was.
+    run: Option<RunStart>,
+}
+
+struct RunStart {
+    front: Option<i32>,
+    hardware_presses: u32,
+    focus: crate::input::ax_actions::FocusedElement,
+    /// The element the caller addressed, if any: it must keep the focus.
+    addressed: Option<usize>,
+    /// Tab moves the focus on purpose; the window still has to stay.
+    moves_focus: bool,
+}
+
+impl RunStart {
+    fn focus_held(&self, pid: i32) -> bool {
+        self.focus.is_current(pid)
+            && self.addressed.is_none_or(|element| {
+                crate::input::ax_actions::element_has_keyboard_focus(pid, element)
+            })
+    }
+}
+
+/// What a run reads again before each key.
+struct RunNow {
+    front_changed: bool,
+    target_in_front: bool,
+    user_pressed: bool,
+}
+
+impl KeyWatch {
+    fn begin(pid: i32, window_id: u32, key: &str, several: bool, addressed: Option<usize>) -> Self {
+        Self {
+            pid,
+            window_id,
+            run: several.then(|| RunStart {
+                front: crate::input::skylight::front_process_pid(),
+                hardware_presses: hardware_presses(),
+                focus: crate::input::ax_actions::FocusedElement::read(pid),
+                addressed,
+                moves_focus: key.eq_ignore_ascii_case("tab"),
+            }),
+        }
+    }
+
+    fn stop(&self) -> Option<KeyStop> {
+        let Some(run) = &self.run else {
+            return (!crate::input::skylight::keys_reach_window(self.pid, self.window_id))
+                .then_some(KeyStop::WindowLostKeyboard);
+        };
+        run_stop(
+            &RunNow {
+                front_changed: crate::input::skylight::front_process_pid() != run.front,
+                target_in_front: run.front == Some(self.pid),
+                user_pressed: hardware_presses() != run.hardware_presses,
+            },
+            || crate::input::skylight::window_itself_has_keys(self.pid, self.window_id),
+            || run.moves_focus || run.focus_held(self.pid),
+        )
+    }
+}
+
+/// Why a run may not send its next key, if so.
+fn run_stop(
+    now: &RunNow,
+    window_has_keys: impl FnOnce() -> bool,
+    same_focus: impl FnOnce() -> bool,
+) -> Option<KeyStop> {
+    if now.front_changed {
+        return Some(KeyStop::FrontAppChanged);
+    }
+    // While the target is behind another app the user works there; only input
+    // that can reach the target is a takeover.
+    if now.target_in_front && now.user_pressed {
+        return Some(KeyStop::UserInput);
+    }
+    if !window_has_keys() {
+        return Some(KeyStop::WindowLostKeyboard);
+    }
+    (!same_focus()).then_some(KeyStop::FocusMoved)
+}
+
+/// Key and mouse button presses counted on the hardware event source. Keys
+/// posted to a pid do not count there.
+fn hardware_presses() -> u32 {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
+    }
+    const HID_SYSTEM_STATE: i32 = 1;
+    const LEFT_MOUSE_DOWN: u32 = 1;
+    const RIGHT_MOUSE_DOWN: u32 = 3;
+    const KEY_DOWN: u32 = 10;
+    [LEFT_MOUSE_DOWN, RIGHT_MOUSE_DOWN, KEY_DOWN]
+        .into_iter()
+        .fold(0u32, |sum, kind| {
+            sum.wrapping_add(unsafe { CGEventSourceCounterForEventType(HID_SYSTEM_STATE, kind) })
+        })
+}
+
+/// How far a background run got.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyRun {
+    sent: u64,
+    stopped: Option<KeyStop>,
+}
+
+/// Press the key `repeat` times, checking `may_send` before each one.
+fn press_run(
+    repeat: u64,
+    run: &std::sync::Mutex<KeyRun>,
+    mut press: impl FnMut(&mut dyn FnMut() -> Option<KeyStop>) -> anyhow::Result<bool>,
+    mut stop: impl FnMut() -> Option<KeyStop>,
+) -> anyhow::Result<()> {
+    let update = |change: &dyn Fn(&mut KeyRun)| {
+        change(
+            &mut run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    };
+    for index in 0..repeat {
+        if index > 0 {
+            std::thread::sleep(crate::input::keyboard::DEFAULT_KEY_GAP);
+        }
+        let mut why = None;
+        let sent = press(&mut || {
+            why = stop();
+            why
+        })?;
+        if !sent {
+            update(&|run| run.stopped = why);
+            break;
+        }
+        update(&|run| run.sent += 1);
+    }
+    Ok(())
+}
+
+fn incomplete_run(pid: i32, window_id: u32, key: &str, repeat: u64, run: KeyRun) -> ToolResult {
+    let stopped = run.stopped.map_or("send_failed", KeyStop::code);
+    if run.sent == 0 && run.stopped.is_some() {
+        return super::background_refusal_result(
+            pid,
+            window_id,
+            &cua_driver_core::background_input::BackgroundRefusal {
+                code: super::WINDOW_NOT_KEY,
+                reason: format!("{stopped} before the first key, so no key was sent"),
+                advice: Some("foreground"),
+            },
+        );
+    }
+    ToolResult::error(format!(
+        "press_key incomplete: sent {} of {repeat} presses of {key}, then stopped ({stopped}). \
+         Read the window before sending the rest.",
+        run.sent
+    ))
+    .with_structured(serde_json::json!({
+        "code": "press_key_incomplete",
+        "path": "key_events",
+        "effect": "partial",
+        "requested_presses": repeat,
+        "sent_presses": run.sent,
+        // The action record publishes this as the delivered count.
+        "delivered_chars": run.sent,
+        "stopped": stopped,
+    }))
+}
+
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
         return refusal;
@@ -270,6 +466,12 @@ fn def() -> &'static ToolDef {
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land."),
+                "repeat": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_REPEAT,
+                    "description": "Press the key this many times in one call (default 1). Background with window_id only. Stops at once when the front app changes, a sheet or another window takes the keyboard, the focused element changes (except with tab), or the user types or clicks in the front target, and reports how many presses were sent."
+                },
                 "locked_input": super::locked_input_schema()
             },
             "additionalProperties": false
@@ -373,6 +575,32 @@ impl Tool for PressKeyTool {
             );
         }
 
+        let repeat = match args.get("repeat") {
+            None => 1,
+            Some(value) => match value.as_u64().filter(|n| (1..=MAX_REPEAT).contains(n)) {
+                Some(n) => n,
+                None => {
+                    return ToolResult::error(format!(
+                        "press_key.repeat must be an integer from 1 to {MAX_REPEAT}."
+                    ))
+                    .with_structured(serde_json::json!({ "code": "invalid_arguments" }))
+                }
+            },
+        };
+        if repeat > 1
+            && (fg
+                || window_id.is_none()
+                || px.is_some()
+                || py.is_some()
+                || args.get("locked_input").and_then(Value::as_bool) == Some(true))
+        {
+            return ToolResult::error(
+                "press_key.repeat needs background delivery to a window_id, without x,y or \
+                 locked_input. No key was sent.",
+            )
+            .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
+        }
+
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         // ── Exact-target background gate (macOS background input v1) ──
@@ -409,7 +637,7 @@ impl Tool for PressKeyTool {
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
         // Under a lock it cannot be confirmed, and the caller accepted that.
-        let _key_scope = match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
+        let key_scope = match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
             Ok(scope) => scope,
             Err(refusal) => return refusal,
         };
@@ -484,6 +712,14 @@ impl Tool for PressKeyTool {
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let prompt = PromptInput::from_args(&args);
+        // An inline editor can close at any key and a run can be taken over,
+        // so both are checked again right before each key.
+        let watched_window = window_id.filter(|_| {
+            !fg && !under_lock
+                && (repeat > 1 || key_scope.as_ref().is_some_and(|s| s.is_inline_editor()))
+        });
+        let run = Arc::new(std::sync::Mutex::new(KeyRun::default()));
+        let run_in_task = run.clone();
 
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
@@ -547,7 +783,26 @@ impl Tool for PressKeyTool {
                             |target| {
                                 crate::input::ax_actions::element_has_keyboard_focus(pid, target)
                             },
-                            || crate::input::keyboard::press_key(pid, &key, &m),
+                            || {
+                                let Some(wid) = watched_window else {
+                                    return crate::input::keyboard::press_key(pid, &key, &m);
+                                };
+                                let watch =
+                                    KeyWatch::begin(pid, wid, &key, repeat > 1, pre_focus_ptr);
+                                press_run(
+                                    repeat,
+                                    &run_in_task,
+                                    |stop| {
+                                        crate::input::keyboard::press_key_while(
+                                            pid,
+                                            &key,
+                                            &m,
+                                            || stop().is_none(),
+                                        )
+                                    },
+                                    || watch.stop(),
+                                )
+                            },
                         )
                     })
                 })
@@ -558,7 +813,17 @@ impl Tool for PressKeyTool {
 
         let changes = super::finish_window_observation(snapshot).await;
 
+        let run = *run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let not_sent = matches!(result, Ok(Err(_))) && run.sent == 0;
+        if let Some(wid) = watched_window.filter(|_| run.sent < repeat && !not_sent) {
+            return incomplete_run(pid, wid, &display_key, repeat, run);
+        }
+
         let delivery_outcome = match result {
+            // A change after several presses proves some of them, not all.
+            Ok(Ok(true)) if repeat > 1 => PressKeyDeliveryOutcome::Unverifiable,
             Ok(result) => map_delivery_outcome(result),
             Err(error) => {
                 PressKeyDeliveryOutcome::Failed(anyhow::anyhow!("posting task failed: {error}"))
@@ -592,8 +857,16 @@ impl Tool for PressKeyTool {
                 } else {
                     String::new()
                 };
+                let times = if repeat > 1 {
+                    structured["sent_presses"] = repeat.into();
+                    // Published as the action's delivered count.
+                    structured["delivered_chars"] = repeat.into();
+                    format!(" {repeat} times")
+                } else {
+                    String::new()
+                };
                 ToolResult::text(format!(
-                    "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
+                    "✅ Pressed {display_key}{times} on pid {pid}{label}.{note}{}",
                     changes.result_suffix()
                 ))
                 .with_structured(structured)
@@ -851,6 +1124,85 @@ mod tests {
         assert_eq!(
             failure.structured_content.unwrap()["code"],
             "delivery_failed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod key_run_tests {
+    use super::{press_run, run_stop, KeyRun, KeyStop, RunNow};
+    use std::sync::Mutex;
+
+    #[test]
+    fn a_run_stops_before_the_key_that_may_not_go_out() {
+        let run = Mutex::new(KeyRun::default());
+        let mut pressed = 0;
+        let mut checks = 0;
+        press_run(
+            5,
+            &run,
+            |stop| {
+                if stop().is_some() {
+                    return Ok(false);
+                }
+                pressed += 1;
+                Ok(true)
+            },
+            || {
+                checks += 1;
+                (checks > 3).then_some(KeyStop::UserInput)
+            },
+        )
+        .unwrap();
+        let run = *run.lock().unwrap();
+        assert_eq!((pressed, run.sent), (3, 3));
+        assert_eq!(run.stopped, Some(KeyStop::UserInput));
+    }
+
+    #[test]
+    fn a_failed_post_keeps_the_count_already_sent() {
+        let run = Mutex::new(KeyRun::default());
+        let mut calls = 0;
+        let result = press_run(
+            4,
+            &run,
+            |_| {
+                calls += 1;
+                anyhow::ensure!(calls < 3, "post failed");
+                Ok(true)
+            },
+            || None,
+        );
+        assert!(result.is_err());
+        assert_eq!(run.lock().unwrap().sent, 2);
+    }
+
+    #[test]
+    fn a_run_stops_on_a_takeover_a_lost_window_or_a_moved_focus() {
+        let now = |front_changed, target_in_front, user_pressed| RunNow {
+            front_changed,
+            target_in_front,
+            user_pressed,
+        };
+        let quiet = now(false, false, false);
+        assert_eq!(run_stop(&quiet, || true, || true), None);
+        assert_eq!(
+            run_stop(&quiet, || false, || true),
+            Some(KeyStop::WindowLostKeyboard)
+        );
+        assert_eq!(
+            run_stop(&quiet, || true, || false),
+            Some(KeyStop::FocusMoved)
+        );
+        assert_eq!(
+            run_stop(&now(false, true, true), || true, || true),
+            Some(KeyStop::UserInput)
+        );
+        // The user typing in another app is no takeover of the target.
+        assert_eq!(run_stop(&now(false, false, true), || true, || true), None);
+        assert_eq!(
+            run_stop(&now(true, true, false), || true, || true),
+            Some(KeyStop::FrontAppChanged)
         );
     }
 }

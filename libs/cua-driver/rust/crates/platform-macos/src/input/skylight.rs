@@ -63,6 +63,9 @@ pub enum KeyPrime {
     /// The in-app key-window records ([`post_window_key_records`]).
     KeyRecords,
     AxFocusedWindow,
+    /// The keyboard is in an inline editor of the window
+    /// ([`crate::ax::bindings::inline_editor_open`]). Nothing was posted.
+    InlineEditor,
 }
 
 /// Where an app's keyboard focus is, as Accessibility reports it.
@@ -190,13 +193,25 @@ impl WindowKeyScope {
 
     /// Whether entering the scope posted key-window records to the app.
     pub fn posted_records(&self) -> bool {
-        self.primed != KeyPrime::AlreadyKey
+        !matches!(self.primed, KeyPrime::AlreadyKey | KeyPrime::InlineEditor)
+    }
+
+    /// Whether the scope was entered on an inline editor. The editor can
+    /// close at any key, so each key must first pass [`keys_reach_window`].
+    pub fn is_inline_editor(&self) -> bool {
+        self.primed == KeyPrime::InlineEditor
     }
 }
 
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
-        if self.primed == KeyPrime::AlreadyKey {
+        if !self.posted_records() {
+            return;
+        }
+        // The user came to the app meanwhile and is already in another window.
+        if front_process_pid() == Some(self.pid)
+            && !key_focus_of_pid(self.pid).routes_to(self.target)
+        {
             return;
         }
         let Some(previous) = restore_target(
@@ -208,9 +223,18 @@ impl Drop for WindowKeyScope {
             return;
         };
         match self.primed {
-            KeyPrime::AlreadyKey => {}
+            KeyPrime::AlreadyKey | KeyPrime::InlineEditor => {}
             KeyPrime::KeyRecords => {
-                post_window_key_records(self.pid, Some(self.target), previous);
+                let post = |pace| {
+                    post_window_key_records(self.pid, Some(self.target), previous, pace);
+                };
+                post(RecordPace::Quick);
+                let handed_back = wait_reported(QUICK_REPORT, &mut || {
+                    key_focus_of_pid(self.pid).routes_to(previous)
+                });
+                if !handed_back {
+                    post(RecordPace::Full);
+                }
             }
             KeyPrime::AxFocusedWindow => {
                 set_app_focused_window(self.pid, previous);
@@ -250,6 +274,26 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
     }
 }
 
+/// Whether a key posted to `pid` now still goes to `target`: it is the app's
+/// focused window, or the focus is in an inline editor of it. Read right
+/// before a key goes out. An app that names neither is a refusal.
+pub fn keys_reach_window(pid: pid_t, target: u32) -> bool {
+    match crate::ax::bindings::focused_window_id_of_pid(pid) {
+        Some(window) => window.is(target),
+        None => crate::ax::bindings::inline_editor_open(pid, target),
+    }
+}
+
+/// [`keys_reach_window`] for a run of keys: `target` itself holds the focus,
+/// or an inline editor of it. A sheet attached to it does not count, because
+/// the rest of the run could press its default button.
+pub fn window_itself_has_keys(pid: pid_t, target: u32) -> bool {
+    match crate::ax::bindings::focused_window_id_of_pid(pid) {
+        Some(window) => window.own == target,
+        None => crate::ax::bindings::inline_editor_open(pid, target),
+    }
+}
+
 /// The app's focus as Accessibility reports it.
 fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
     KeyFocus {
@@ -262,6 +306,52 @@ fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
 /// the focus record while it is still handling the defocus (measured on
 /// LibreOffice 26.8: about half the switches failed without a pause).
 const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// How long to pause between the key-window records. The app reports nothing
+/// until the last one, so the pauses are fixed and the result is what counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordPace {
+    /// [`KEY_RECORD_QUICK`], for a first try whose result is confirmed.
+    Quick,
+    /// [`KEY_RECORD_SETTLE`], for an app that needs longer.
+    Full,
+}
+
+impl RecordPace {
+    fn pause(self) {
+        std::thread::sleep(match self {
+            Self::Quick => KEY_RECORD_QUICK,
+            Self::Full => KEY_RECORD_SETTLE,
+        });
+    }
+}
+
+/// Measured on an AppKit app: without a pause 7 of 30 switches failed, with
+/// 10 ms none did.
+const KEY_RECORD_QUICK: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Longest wait for the report after a quick try; it came within 30 ms.
+const QUICK_REPORT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How often the app's focus is read after the records.
+const KEY_RECORD_POLL: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Read `reported` until it holds twice in a row, at most for `limit`.
+fn wait_reported(limit: std::time::Duration, reported: &mut impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    let mut held = false;
+    loop {
+        std::thread::sleep(KEY_RECORD_POLL);
+        let now = reported();
+        if now && held {
+            return true;
+        }
+        held = now;
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
 
 /// Move key status inside `pid` from `current` to `target` without activating
 /// the app, raising a window or touching the pointer. Every record goes to
@@ -276,7 +366,12 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 ///
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
-pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
+pub fn post_window_key_records(
+    pid: pid_t,
+    current: Option<u32>,
+    target: u32,
+    pace: RecordPace,
+) -> bool {
     crate::focus_arbiter::end_detached();
     let Some(post) = post_event_record_to_fn() else {
         return false;
@@ -293,12 +388,12 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
         let mut defocus = focus_record(current);
         defocus[0x8A] = 0x02;
         ok &= send(&defocus);
-        std::thread::sleep(KEY_RECORD_SETTLE);
+        pace.pause();
     }
     let mut focus = focus_record(target);
     focus[0x8A] = 0x01;
     ok &= send(&focus);
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    pace.pause();
     for event_kind in [0x01, 0x02] {
         ok &= send(&make_key_window_record(target, event_kind));
     }
@@ -315,7 +410,13 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
 /// The make-key records are handled on the app's main thread, so the change
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
-fn await_key_focus(pid: pid_t, target: u32, budget: std::time::Duration) {
+fn await_key_focus(pid: pid_t, target: u32, budget: std::time::Duration, pace: RecordPace) {
+    if pace == RecordPace::Quick {
+        wait_reported(QUICK_REPORT, &mut || {
+            key_focus_of_pid(pid).settled_on(target)
+        });
+        return;
+    }
     std::thread::sleep(KEY_RECORD_SETTLE);
     let deadline = std::time::Instant::now() + budget;
     while !key_focus_of_pid(pid).settled_on(target) && std::time::Instant::now() < deadline {
@@ -343,6 +444,19 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
     )
 }
 
+/// Why no keys go to `target` while the app is in front and its keyboard is
+/// elsewhere: the user may be typing there, and what they type would follow
+/// the keyboard to `target`.
+fn front_app_refusal(target: u32, holder: Option<u32>) -> String {
+    let holder = holder.map_or("no window it names".to_owned(), |id| format!("window {id}"));
+    format!(
+        "the app is in front and its keyboard is in {holder}, not in window {target}; the user \
+         may be typing there, so the keyboard was not moved and no keys were sent. Write the \
+         value with set_value, or use delivery_mode:\"foreground\" when the user is not \
+         using the app"
+    )
+}
+
 /// Make `target_wid` the app's key window (no activation, no raise, no
 /// pointer), confirmed by re-reading the app's focus, and return a guard that
 /// hands key back. `Err` when it cannot be confirmed.
@@ -350,20 +464,63 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
     let before = key_focus_of_pid(pid);
     let previous = before.window.map(|window| window.own);
     let order_before = app_window_order(pid);
+    // Finder names no focused window while its rename field is open, so the
+    // records below can never confirm one: every pass would wait out its
+    // budget (1.6 s) and refuse, although keys already go to the field.
+    if before.window.is_none() && crate::ax::bindings::inline_editor_open(pid, target_wid) {
+        return Ok(WindowKeyScope {
+            pid,
+            target: target_wid,
+            previous,
+            order_before,
+            primed: KeyPrime::InlineEditor,
+            activation: None,
+        });
+    }
+    let in_front = || front_process_pid() == Some(pid);
+    if in_front() {
+        return if before.routes_to(target_wid) {
+            Ok(WindowKeyScope {
+                pid,
+                target: target_wid,
+                previous,
+                order_before,
+                primed: KeyPrime::AlreadyKey,
+                activation: None,
+            })
+        } else {
+            Err(front_app_refusal(target_wid, previous))
+        };
+    }
+    let mut pace = RecordPace::Quick;
     let primed = prime_exact_window_key(
         target_wid,
         || key_focus_of_pid(pid),
         || {
-            let ok = post_window_key_records(pid, previous, target_wid);
+            if in_front() {
+                return false;
+            }
+            // The first pass is quick; if it is not confirmed, the second
+            // waits in full.
+            let pace = std::mem::replace(&mut pace, RecordPace::Full);
+            let ok = post_window_key_records(pid, previous, target_wid, pace);
             if ok {
-                await_key_focus(pid, target_wid, std::time::Duration::from_millis(400));
+                await_key_focus(pid, target_wid, std::time::Duration::from_millis(400), pace);
             }
             ok
         },
         || {
+            if in_front() {
+                return false;
+            }
             let ok = set_app_focused_window(pid, target_wid);
             if ok {
-                await_key_focus(pid, target_wid, std::time::Duration::from_millis(200));
+                await_key_focus(
+                    pid,
+                    target_wid,
+                    std::time::Duration::from_millis(200),
+                    RecordPace::Full,
+                );
             }
             ok
         },

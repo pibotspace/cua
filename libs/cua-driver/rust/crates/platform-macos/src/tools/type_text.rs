@@ -1375,7 +1375,18 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
+    // An inline editor (Finder's rename field) can close at any key, and the
+    // rest would then drive the file list: check it before every key.
+    let editor_window = window_id.filter(|&wid| crate::ax::bindings::inline_editor_open(pid, wid));
+    let exact_keys_window = exact_keys_window.or(editor_window);
+    let editor = editor_window.map(|_| crate::input::ax_actions::FocusedElement::read(pid));
     let send = |text: &str, delay_ms: u64| match exact_keys_window {
+        Some(wid) if editor_window.is_some() => {
+            crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
+                crate::ax::bindings::inline_editor_open(pid, wid)
+                    && editor.as_ref().is_some_and(|field| field.is_current(pid))
+            })
+        }
         Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
             !crate::input::skylight::sibling_window_focused(pid, wid)
         }),

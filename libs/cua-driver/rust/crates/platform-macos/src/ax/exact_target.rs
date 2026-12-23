@@ -61,7 +61,21 @@ pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
             return window_id;
         }
     }
-    nearest_window_ancestor(element)
+    nearest_window_ancestor(element).or_else(|| inline_editor_window_id(element))
+}
+
+/// The window an inline editor belongs to: a text field that AX ties to no
+/// window, drawn in a WindowServer window of its own whose parent is the
+/// document window (Finder's rename field). It answers to both ids, as a
+/// sheet does. Read last, so an element with a window of its own never pays
+/// for the lookup.
+unsafe fn inline_editor_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
+    if copy_string_attr(element, "AXRole").as_deref() != Some("AXTextField") {
+        return None;
+    }
+    let own = ax_get_window_id(element)?;
+    let root = crate::input::skylight::window_parent_id(own)?;
+    (own != root).then_some(AxWindowId { own, root })
 }
 
 /// Whether one of `window`'s children is an `AXSheet`.

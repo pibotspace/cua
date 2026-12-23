@@ -706,7 +706,26 @@ unsafe fn require_live_menu_window(
         CFRelease(window as CFTypeRef);
         id
     };
-    require_menu_window(requested, read("AXFocusedWindow"), read("AXMainWindow"))
+    let main = read("AXMainWindow");
+    // With its rename field open Finder names no focused window; the field
+    // is part of the requested window when WindowServer says so.
+    let focused = read("AXFocusedWindow").or_else(|| {
+        let pid = pid_of_element(app)?;
+        crate::ax::bindings::inline_editor_open(pid, requested).then_some(requested)
+    });
+    require_menu_window(requested, focused, main)
+}
+
+unsafe fn pid_of_element(element: AXUIElementRef) -> Option<i32> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementGetPid(
+            element: AXUIElementRef,
+            pid: *mut libc::pid_t,
+        ) -> crate::ax::bindings::AXError;
+    }
+    let mut pid = 0;
+    (AXUIElementGetPid(element, &mut pid) == kAXErrorSuccess && pid > 0).then_some(pid)
 }
 
 /// `off_space`: WindowServer places the requested window on another Space.
@@ -834,7 +853,12 @@ unsafe fn invoke_path_in_background(
             bound?;
             let posted = admission.admit(|| {
                 records_tried = true;
-                crate::input::skylight::post_window_key_records(pid, None, window_id)
+                crate::input::skylight::post_window_key_records(
+                    pid,
+                    None,
+                    window_id,
+                    crate::input::skylight::RecordPace::Full,
+                )
             })?;
             if posted {
                 primed = true;
