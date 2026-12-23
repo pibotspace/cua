@@ -312,6 +312,32 @@ pub(crate) fn background_refusal_result(
     .with_structured(structured)
 }
 
+/// The refusal of a click or drag that would have taken the keyboard from the
+/// user; see [`crate::input::front_keyboard`]. No button went down, and fronting the
+/// window would take the keyboard too, so it is not advised.
+pub(crate) fn user_in_app_refusal(
+    pid: i32,
+    window_id: u32,
+    error: &anyhow::Error,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    let user = error.downcast_ref::<crate::input::front_keyboard::UserInApp>()?;
+    let mut result = background_refusal_result(
+        pid,
+        window_id,
+        &cua_driver_core::background_input::BackgroundRefusal {
+            code: WINDOW_NOT_KEY,
+            reason: user.to_string(),
+            advice: None,
+        },
+    );
+    // Tells this refusal, which passes when the user pauses, from the other
+    // `window_not_key` ones.
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured["cause"] = serde_json::json!("user_active");
+    }
+    Some(result)
+}
+
 /// Structured `element_disabled` refusal: the control reported
 /// `AXEnabled=false` immediately before dispatch and nothing was sent.
 ///

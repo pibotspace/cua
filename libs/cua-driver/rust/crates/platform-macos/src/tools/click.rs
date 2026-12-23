@@ -1387,7 +1387,7 @@ impl ClickTool {
                                 )
                             },
                         )
-                        .map(|()| MiddleClickDelivery::ForegroundHid)
+                        .map(|()| (MiddleClickDelivery::ForegroundHid, ""))
                     } else if foreground {
                         crate::input::skylight::with_foreground_assist(
                             pid as libc::pid_t,
@@ -1401,26 +1401,42 @@ impl ClickTool {
                         .map(|assisted| {
                             // The helper's bool reports its SPI path, not
                             // whether the target's focus was observed.
-                            if assisted {
+                            let delivery = if assisted {
                                 MiddleClickDelivery::ForegroundAssistedCgEvent
                             } else {
                                 MiddleClickDelivery::BackgroundCgEvent
-                            }
+                            };
+                            (delivery, "")
                         })
                     } else {
                         ensure_observed_identity(&middle_guard)?;
                         ensure_enabled()?;
-                        routed_middle_click().map(|()| MiddleClickDelivery::BackgroundCgEvent)
+                        crate::input::front_keyboard::keeping_keyboard(
+                            pid,
+                            wid,
+                            false,
+                            routed_middle_click,
+                        )
+                        .map(|((), after)| (MiddleClickDelivery::BackgroundCgEvent, after.note()))
                     }
                 })
                 .await;
                 return match result {
-                    Ok(Ok(delivery)) => middle_click_result(pid, idx, delivery),
+                    Ok(Ok((delivery, keyboard))) => {
+                        let mut result = middle_click_result(pid, idx, delivery);
+                        if !keyboard.is_empty() {
+                            result
+                                .content
+                                .push(cua_driver_core::protocol::Content::text(keyboard.trim()));
+                        }
+                        result
+                    }
                     Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => {
                         identity_refusal()
                     }
                     Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                         .or_else(|| sheet_refusal(&e))
+                        .or_else(|| super::user_in_app_refusal(pid, wid, &e))
                         .or_else(|| super::element_disabled_error(pid, wid, &e, foreground))
                         .unwrap_or_else(|| ToolResult::error(format!("Middle-click failed: {e}"))),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1669,6 +1685,7 @@ impl ClickTool {
                     }
                     None => crate::security_prompt::tool_result(&e)
                         .or_else(|| sheet_refusal(&e))
+                        .or_else(|| super::user_in_app_refusal(pid, wid, &e))
                         .or_else(|| outcome_unknown_result(&e))
                         .unwrap_or_else(|| ToolResult::error(format!("AX action failed: {e}"))),
                 },
@@ -2106,6 +2123,26 @@ impl ClickTool {
             // is required by Chromium gates and remote-HID proxies such as
             // iPhone Mirroring. Re-pin after the focus record because changing
             // AppKit active state can disturb overlay ordering.
+            // The focus record below already moves the keyboard inside an app
+            // that is in front, so the user's window is looked up before it.
+            let front_keyboard = match window_id.filter(|_| !fg) {
+                Some(wid) => {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::input::front_keyboard::FrontKeyboard::before_click(pid, wid)
+                    })
+                    .await
+                    {
+                        Ok(Ok(keyboard)) => keyboard,
+                        Ok(Err(user)) => {
+                            let error = anyhow::Error::from(user);
+                            return super::user_in_app_refusal(pid, wid, &error)
+                                .unwrap_or_else(|| ToolResult::error(error.to_string()));
+                        }
+                        Err(error) => return ToolResult::error(format!("Task error: {error}")),
+                    }
+                }
+                None => None,
+            };
             let focus_without_raise = if activation_policy
                 == PixelActivationPolicy::AllowTargetWithoutRaise
             {
@@ -2266,6 +2303,15 @@ impl ClickTool {
                 .await;
             }
 
+            // Whatever became of the click, the keyboard goes back.
+            let keyboard = match front_keyboard {
+                Some(keyboard) => tokio::task::spawn_blocking(move || keyboard.after_click())
+                    .await
+                    .unwrap_or(crate::input::front_keyboard::KeyboardAfter::NotReturned)
+                    .note(),
+                None => "",
+            };
+
             let changes = super::finish_window_observation(snapshot).await;
 
             let button_label = match (button_str.as_str(), count) {
@@ -2289,7 +2335,7 @@ impl ClickTool {
                     });
                     changes.add_window_identity(&mut structured);
                     ToolResult::text(format!(
-                        "✅ Posted {button_label} {target} ({}).{}",
+                        "✅ Posted {button_label} {target} ({}).{keyboard}{}",
                         super::pixel_route::delivery_note(route),
                         changes.result_suffix()
                     ))
@@ -2304,7 +2350,7 @@ impl ClickTool {
                             &e.to_string(),
                         )
                     }
-                    None => ToolResult::error(format!("{button_label} failed: {e}")),
+                    None => ToolResult::error(format!("{button_label} failed: {e}.{keyboard}")),
                 },
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
@@ -2581,17 +2627,21 @@ fn focus_text_entry(
              Take a fresh snapshot and click it by pixel"
         );
     };
-    crate::input::mouse::click_at_xy_with_window_local(
-        pid,
-        target.screen_x,
-        target.screen_y,
-        target.window_x,
-        target.window_y,
-        window_id,
-        1,
-        &[],
-        crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
-    )?;
+    let ((), keyboard) =
+        crate::input::front_keyboard::keeping_keyboard(pid, window_id, foreground, || {
+            crate::input::mouse::click_at_xy_with_window_local(
+                pid,
+                target.screen_x,
+                target.screen_y,
+                target.window_x,
+                target.window_y,
+                window_id,
+                1,
+                &[],
+                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+            )
+        })?;
+    let keyboard = keyboard.note();
     let focused_by_pointer = crate::input::ax_actions::with_confirmed_key_focus(
         Some(element_ptr),
         |_| Ok(()),
@@ -2605,16 +2655,15 @@ fn focus_text_entry(
             format!(
                 "✅ Focused [{idx}] {role} \"{title}\" with a pointer click at its centre \
                  ({x:.0}, {y:.0}): the AXFocused write did not stick; focus confirmed by AX \
-                 read-back."
+                 read-back.{keyboard}"
             ),
             true,
         ));
     }
     Ok(AxClickOutcome {
         summary: format!(
-            "📨 Clicked [{idx}] {role} \"{title}\" at its centre ({x:.0}, {y:.0}), but neither \
-             that click nor an AXFocused write gave it keyboard focus; the application still \
-             reports another element focused."
+            "📨 Clicked [{idx}] {role} \"{title}\" at its centre ({x:.0}, {y:.0}), but the \
+             application does not report it focused afterwards.{keyboard}"
         ),
         needs_webkit_delay: false,
         unadvertised: false,
@@ -2692,6 +2741,7 @@ fn perform_ax_click(
                 anyhow::bail!("selection target stopped exposing AXSelected before delivery");
             };
             let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            let mut keyboard = "";
             if foreground && !modifier_refs.is_empty() {
                 crate::input::mouse::click_at_xy_desktop_with_modifiers_preserving_cursor(
                     prompt,
@@ -2702,17 +2752,25 @@ fn perform_ax_click(
                     &modifier_refs,
                 )?;
             } else {
-                crate::input::mouse::click_at_xy_with_window_local(
+                let ((), after) = crate::input::front_keyboard::keeping_keyboard(
                     pid,
-                    target.screen_x,
-                    target.screen_y,
-                    target.window_x,
-                    target.window_y,
                     window_id,
-                    1,
-                    &modifier_refs,
-                    crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                    foreground,
+                    || {
+                        crate::input::mouse::click_at_xy_with_window_local(
+                            pid,
+                            target.screen_x,
+                            target.screen_y,
+                            target.window_x,
+                            target.window_y,
+                            window_id,
+                            1,
+                            &modifier_refs,
+                            crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                        )
+                    },
                 )?;
+                keyboard = after.note();
             }
             // AppKit may publish a transient AXSelected transition while the
             // event queue is still resolving the gesture. Let it settle before
@@ -2748,7 +2806,7 @@ fn perform_ax_click(
                                         "✅ Selected nearest {selected_role} for [{idx}] {role} \
                                          \"{title}\"; AX selection write was unavailable, so a \
                                          coordinate click was delivered and confirmed by stable \
-                                         AXSelected read-back."
+                                         AXSelected read-back.{keyboard}"
                                     ),
                                     true,
                                 ));
@@ -2764,14 +2822,14 @@ fn perform_ax_click(
             if modifiers.is_empty() {
                 anyhow::bail!(
                     "coordinate click did not produce a stable AXSelected transition; \
-                     last_readback={last_observation:?}; retry after a fresh snapshot"
+                     last_readback={last_observation:?}; retry after a fresh snapshot.{keyboard}"
                 );
             }
             anyhow::bail!(
                 "foreground modified coordinate click did not produce a stable AXSelected \
                  transition while preserving the prior selection; \
                  before_selected={before}, last_readback={last_observation:?}; \
-                 take a fresh snapshot before retrying"
+                 take a fresh snapshot before retrying.{keyboard}"
             );
         }
 
@@ -3490,6 +3548,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_error_after_an_action_that_may_have_worked_is_reported_as_unknown() {
+        let result = super::outcome_unknown_result(&super::action_error("AXOpen", -25205))
+            .expect("an unknown outcome");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "delivery_failed");
+        assert_eq!(structured["effect"], "unverifiable");
+        // The request never reached the app: a plain failure.
+        let refused = super::action_error("AXOpen", -25202);
+        assert!(super::outcome_unknown_result(&refused).is_none());
+        assert!(refused.to_string().contains("-25202"));
+    }
+
+    #[test]
+    fn a_sheet_has_its_own_refusal_and_an_unread_one_asks_for_a_fresh_token() {
+        use super::SheetBlockedTarget;
+        let refusal = |blocked: SheetBlockedTarget| {
+            super::sheet_refusal(&blocked.into())
+                .and_then(|result| result.structured_content)
+                .unwrap()
+        };
+        let sheet = refusal(SheetBlockedTarget::Sheet {
+            window_id: Some(12),
+            title: Some("New Folder".into()),
+        });
+        assert_eq!(sheet["refusal"]["code"], "blocked_by_sheet");
+        assert_eq!(sheet["sheet"]["window_id"], 12);
+        let message = sheet["refusal"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("\"New Folder\" (window_id 12)"),
+            "{message}"
+        );
+        let unread = refusal(SheetBlockedTarget::Unread);
+        assert_eq!(unread["refusal"]["code"], "stale_element_token");
+        assert!(unread.get("sheet").is_none());
+    }
+
     /// A checkbox press shows as any state change; a radio press only as the
     /// radio becoming selected.
     #[test]
@@ -3548,44 +3644,6 @@ mod tests {
                     "findme",
                     || panic!("probed after {err}"),
                     || panic!("probed after {err}"),
-    #[test]
-    fn an_error_after_an_action_that_may_have_worked_is_reported_as_unknown() {
-        let result = super::outcome_unknown_result(&super::action_error("AXOpen", -25205))
-            .expect("an unknown outcome");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.unwrap();
-        assert_eq!(structured["code"], "delivery_failed");
-        assert_eq!(structured["effect"], "unverifiable");
-        // The request never reached the app: a plain failure.
-        let refused = super::action_error("AXOpen", -25202);
-        assert!(super::outcome_unknown_result(&refused).is_none());
-        assert!(refused.to_string().contains("-25202"));
-    }
-
-    #[test]
-    fn a_sheet_has_its_own_refusal_and_an_unread_one_asks_for_a_fresh_token() {
-        use super::SheetBlockedTarget;
-        let refusal = |blocked: SheetBlockedTarget| {
-            super::sheet_refusal(&blocked.into())
-                .and_then(|result| result.structured_content)
-                .unwrap()
-        };
-        let sheet = refusal(SheetBlockedTarget::Sheet {
-            window_id: Some(12),
-            title: Some("New Folder".into()),
-        });
-        assert_eq!(sheet["refusal"]["code"], "blocked_by_sheet");
-        assert_eq!(sheet["sheet"]["window_id"], 12);
-        let message = sheet["refusal"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("\"New Folder\" (window_id 12)"),
-            "{message}"
-        );
-        let unread = refusal(SheetBlockedTarget::Unread);
-        assert_eq!(unread["refusal"]["code"], "stale_element_token");
-        assert!(unread.get("sheet").is_none());
-    }
-
                     ms(30),
                     ms(1),
                 ),

@@ -130,6 +130,20 @@ fn def() -> &'static ToolDef {
     })
 }
 
+/// Refuse right before the drag begins when the user is typing or clicking in
+/// another window of the app: a drag moves the keyboard to its window, as a
+/// click does, and it is not given back afterwards.
+async fn refuse_while_user_in_app(pid: i32, wid: u32) -> Option<ToolResult> {
+    let before = tokio::task::spawn_blocking(move || {
+        crate::input::front_keyboard::FrontKeyboard::before_click(pid, wid).err()
+    })
+    .await;
+    match before {
+        Ok(user) => super::user_in_app_refusal(pid, wid, &anyhow::Error::from(user?)),
+        Err(error) => Some(ToolResult::error(format!("Task error: {error}"))),
+    }
+}
+
 #[async_trait]
 impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
@@ -341,6 +355,9 @@ impl Tool for DragTool {
             // the app's main process instead, where the held button is part
             // of the event; refuse when that route is unavailable.
             if crate::browser::ElectronJs::is_electron(pid) {
+                if let Some(refusal) = refuse_while_user_in_app(pid, wid).await {
+                    return refusal;
+                }
                 return self
                     .electron_background_drag(
                         &cursor_key,
@@ -402,6 +419,9 @@ impl Tool for DragTool {
         let focus_without_raise = if fg {
             false
         } else {
+            if let Some(refusal) = refuse_while_user_in_app(pid, wid).await {
+                return refusal;
+            }
             match tokio::task::spawn_blocking(move || {
                 crate::input::mouse::prepare_background_pixel_click(pid, wid)
             })

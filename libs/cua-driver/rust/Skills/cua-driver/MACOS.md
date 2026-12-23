@@ -626,6 +626,20 @@ sent (`select_menu_would_raise_window`): choose the option with
 closed control and never opens the menu. Native popups and context menus
 still open and flash the window briefly.
 
+### Clicks and drags in another window of the front app
+
+When the app is in front and the user works in another of its windows, a
+background pointer click would move the keyboard to the clicked window. If
+the user pressed a key or button in the last 2 seconds, the click is refused
+with `window_not_key` and `cause:"user_active"`, and nothing is sent: wait for
+a pause and try again in the background. Otherwise the driver clicks,
+gives the keyboard back to the user's window, reads that back and says in
+the result whether it worked. A text field that was clicked loses its focus
+again that way: send the text to the field itself with its `element_token`,
+not to whatever has the focus. A drag is refused in the same case, but the
+keyboard is not given back after one. Element presses that go through
+accessibility do not move the keyboard.
+
 ### Apps that activate themselves
 
 Some apps activate themselves in answer to input, even in the background:
@@ -845,20 +859,6 @@ cell: a value with Tab or Return is refused. For rows, go to the first cell
 and `type_text` with `\t` and `\n` (see "LibreOffice, Numbers and other
 editors in the background").
 
-### Known text-input limits (Catalyst + Electron)
-
-On **Catalyst** apps (WhatsApp, Reminders, Notes-via-Catalyst,
-anything in `/Applications` that's actually `iOSAppOnMac.app`) and
-**Electron** apps (VS Code's Monaco editor, Slack composer, Discord,
-Linear), an AX `type_text` can't reach the rendered text view: the
-`AXSetAttribute(kAXSelectedText)` write succeeds on the AX shim, but
-the UIKit/Chromium view that owns the input never observes it. On
-Electron the shim _echoes the value straight back through `AXValue`_,
-so a naive read-back "confirms" a value that isn't really there.
-
-The driver **detects Electron and refuses to trust that echo**: an
-AX-path `type_text` on an Electron app returns `effect:"unverifiable"` +
-`escalation:{target:"pixel",reason:"effect_unconfirmed"}`, **never** a
 ### Known: native fields that ignore an accessibility write
 
 `set_value` writes a native text field through accessibility and types no
@@ -895,6 +895,20 @@ as one step:
 - In a document window, `set_value` types a space and a backspace after the
   write so the document is saved. The user's keys can fall between them.
 
+### Known text-input limits (Catalyst + Electron)
+
+On **Catalyst** apps (WhatsApp, Reminders, Notes-via-Catalyst,
+anything in `/Applications` that's actually `iOSAppOnMac.app`) and
+**Electron** apps (VS Code's Monaco editor, Slack composer, Discord,
+Linear), an AX `type_text` can't reach the rendered text view: the
+`AXSetAttribute(kAXSelectedText)` write succeeds on the AX shim, but
+the UIKit/Chromium view that owns the input never observes it. On
+Electron the shim _echoes the value straight back through `AXValue`_,
+so a naive read-back "confirms" a value that isn't really there.
+
+The driver **detects Electron and refuses to trust that echo**: an
+AX-path `type_text` on an Electron app returns `effect:"unverifiable"` +
+`escalation:{target:"pixel",reason:"effect_unconfirmed"}`, **never** a
 false `effect:"confirmed"`.
 (On Catalyst the AX value reads back unreadable, so it reports
 unverified too.) Bottom line: on these surfaces **do not trust the AX

@@ -196,6 +196,7 @@ impl Tool for DoubleClickTool {
             return match result {
                 Ok(Ok(msg)) => ToolResult::text(format!("{msg}{}", changes.result_suffix())),
                 Ok(Err(e)) => super::element_disabled_error(pid, wid, &e, foreground)
+                    .or_else(|| super::user_in_app_refusal(pid, wid, &e))
                     .or_else(|| super::click::outcome_unknown_result(&e))
                     .unwrap_or_else(|| ToolResult::error(format!("double_click failed: {e}"))),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -278,12 +279,12 @@ fn ax_double_click(
             ));
         }
         if !foreground {
-            anyhow::bail!(
-                "AXOpen returned {err} for element [{idx}]; background delivery will not \
             let error = super::click::action_error("AXOpen", err);
             if super::click::outcome_unknown_result(&error).is_some() {
                 return Err(error);
             }
+            anyhow::bail!(
+                "AXOpen returned {err} for element [{idx}]; background delivery will not \
                  improvise a pointer fallback after choosing the semantic route"
             );
         }
@@ -317,19 +318,23 @@ fn ax_double_click(
              screen coordinates as window-local for element [{idx}]."
             )
         })?;
-    crate::input::mouse::click_at_xy_with_window_local(
-        pid,
-        cx,
-        cy,
-        wx,
-        wy,
-        wid,
-        2,
-        &[],
-        crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
-    )?;
+    let ((), keyboard) =
+        crate::input::front_keyboard::keeping_keyboard(pid, wid, foreground, || {
+            crate::input::mouse::click_at_xy_with_window_local(
+                pid,
+                cx,
+                cy,
+                wx,
+                wy,
+                wid,
+                2,
+                &[],
+                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+            )
+        })?;
     Ok(format!(
-        "✅ Double-clicked element [{idx}] at ({cx:.1}, {cy:.1})."
+        "✅ Double-clicked element [{idx}] at ({cx:.1}, {cy:.1}).{}",
+        keyboard.note()
     ))
 }
 

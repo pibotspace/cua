@@ -157,7 +157,8 @@ impl Tool for RightClickTool {
 
             return match result {
                 Ok(Ok(msg)) => ToolResult::text(msg),
-                Ok(Err(e)) => ToolResult::error(format!("Right-click failed: {e}")),
+                Ok(Err(e)) => super::user_in_app_refusal(pid, wid, &e)
+                    .unwrap_or_else(|| ToolResult::error(format!("Right-click failed: {e}"))),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -263,7 +264,7 @@ impl Tool for RightClickTool {
             Err(refusal) => return refusal,
         };
         let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<&'static str> {
             let _key_focus = (!fg)
                 .then(|| crate::key_focus_guard::protect(pid))
                 .flatten();
@@ -300,20 +301,27 @@ impl Tool for RightClickTool {
                         wid,
                         do_it,
                     )
+                    .map(|()| "")
                 }
-                _ => do_it(),
+                (_, Some(wid)) => {
+                    crate::input::front_keyboard::keeping_keyboard(pid, wid, fg, do_it)
+                        .map(|((), keyboard)| keyboard.note())
+                }
+                _ => do_it().map(|()| ""),
             }
         })
         .await;
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "Right-clicked{mod_suffix} at ({screen_x:.1}, {screen_y:.1}) ({}).",
+            Ok(Ok(keyboard)) => ToolResult::text(format!(
+                "Right-clicked{mod_suffix} at ({screen_x:.1}, {screen_y:.1}) ({}).{keyboard}",
                 super::pixel_route::delivery_note(route)
             ))
             .with_structured(serde_json::json!({
                 "path": super::pixel_route::path_label(route), "verified": false, "effect": "unverifiable"
             })),
-            Ok(Err(e)) => match crate::security_prompt::tool_result(&e) {
+            Ok(Err(e)) => match crate::security_prompt::tool_result(&e)
+                .or_else(|| super::user_in_app_refusal(pid, window_id.unwrap_or_default(), &e))
+            {
                 Some(refusal) => refusal,
                 None if route == super::pixel_route::PixelClickRoute::ForegroundHid => {
                     super::pixel_route::foreground_unavailable(
@@ -371,9 +379,12 @@ fn ax_show_menu(element_ptr: usize, idx: usize, pid: i32, wid: u32) -> anyhow::R
     let (wx, wy) = crate::windows::window_bounds_by_id(wid)
         .map(|b| (cx - b.x, cy - b.y))
         .unwrap_or((cx, cy));
-    crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[])?;
+    let ((), keyboard) = crate::input::front_keyboard::keeping_keyboard(pid, wid, false, || {
+        crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[])
+    })?;
     Ok(format!(
         "Right-clicked [{idx}] {role} \"{title}\" at element center ({cx:.0}, {cy:.0}) \
-         (pixel right-click; element advertises no AXShowMenu)."
+         (pixel right-click; element advertises no AXShowMenu).{}",
+        keyboard.note()
     ))
 }
