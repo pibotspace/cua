@@ -702,6 +702,157 @@ unsafe fn item_is_save(item: AXUIElementRef) -> bool {
             == 0.0
 }
 
+/// What an item's enabled state must be checked for before its press.
+///
+/// AppKit validates an item when its menu opens and keeps the answer
+/// afterwards: an item enabled for an earlier selection still reads as enabled
+/// once nothing is selected. Pressed then, the command runs all the same, and
+/// Cut with nothing selected empties the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleRisk {
+    /// Copy: acts on the selection.
+    Copies,
+    /// Cut: acts on the selection, in an editable text only.
+    Cuts,
+    /// Takes something away: Delete, Undo, Revert, Replace and the like.
+    Discards,
+}
+
+/// Known by the item's `AXIdentifier`, which is its action's name in every
+/// language, or by its key equivalent. `None` for an item that a leftover
+/// enabled state does no harm to, and for one that names itself in neither way.
+fn stale_risk(identifier: &str, cmd_char: &str, modifiers: i64) -> Option<StaleRisk> {
+    match (cmd_char, modifiers) {
+        ("x" | "X", 0) => return Some(StaleRisk::Cuts),
+        ("c" | "C", 0) => return Some(StaleRisk::Copies),
+        // Undo and, with Shift, Redo; a Delete key with any modifiers.
+        ("z" | "Z", 0 | 1) | ("\u{8}" | "\u{7f}", _) => return Some(StaleRisk::Discards),
+        _ => {}
+    }
+    let words = identifier_words(identifier);
+    let names = |known: &[&str]| words.iter().any(|word| known.contains(&word.as_str()));
+    if names(&[
+        "delete", "remove", "trash", "undo", "redo", "revert", "replace", "discard", "erase",
+        "clear",
+    ]) {
+        Some(StaleRisk::Discards)
+    } else if names(&["cut"]) {
+        Some(StaleRisk::Cuts)
+    } else if names(&["copy"]) {
+        Some(StaleRisk::Copies)
+    } else {
+        None
+    }
+}
+
+/// The lower-case words of an action name: `revertDocumentToSaved:` is
+/// `revert`, `document`, `to`, `saved`.
+fn identifier_words(identifier: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    for ch in identifier.chars() {
+        if !ch.is_alphanumeric() || ch.is_uppercase() {
+            words.push(String::new());
+        }
+        if ch.is_alphanumeric() {
+            words
+                .last_mut()
+                .expect("never empty")
+                .extend(ch.to_lowercase());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// What names a menu item other than its title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ItemKey {
+    identifier: String,
+    cmd_char: String,
+    modifiers: i64,
+}
+
+impl ItemKey {
+    unsafe fn read(item: AXUIElementRef) -> Self {
+        Self {
+            identifier: copy_string_attr(item, "AXIdentifier").unwrap_or_default(),
+            cmd_char: copy_string_attr(item, "AXMenuItemCmdChar").unwrap_or_default(),
+            modifiers: crate::ax::bindings::copy_number_attr(item, "AXMenuItemCmdModifiers")
+                .unwrap_or(0.0) as i64,
+        }
+    }
+
+    fn stale_risk(&self) -> Option<StaleRisk> {
+        stale_risk(&self.identifier, &self.cmd_char, self.modifiers)
+    }
+
+    /// The one item with this key among `keys`, `None` when none or several
+    /// have it, or when it has no key equivalent to be known by.
+    fn only_match(&self, keys: &[ItemKey]) -> Option<usize> {
+        let mut same = (0..keys.len()).filter(|&index| keys[index] == *self);
+        let found = same.next().filter(|_| !self.cmd_char.is_empty())?;
+        same.next().is_none().then_some(found)
+    }
+}
+
+/// The item directly below `level` that `key` names. Opening a menu renames
+/// some items, so Undo Typing can read Undo Paste afterwards.
+unsafe fn renamed_item(level: AXUIElementRef, key: &ItemKey) -> Option<AXUIElementRef> {
+    let children = semantic_children(level);
+    let keys: Vec<ItemKey> = children.iter().map(|&child| ItemKey::read(child)).collect();
+    let picked = key.only_match(&keys);
+    let mut found = None;
+    for (index, child) in children.into_iter().enumerate() {
+        if picked == Some(index) {
+            found = Some(child);
+        } else {
+            CFRelease(child as CFTypeRef);
+        }
+    }
+    found
+}
+
+/// The focused text of the window a command is for.
+#[derive(Debug, Clone, Copy)]
+struct FocusedText {
+    selected: usize,
+    editable: bool,
+    password: bool,
+}
+
+/// Whether the item must be validated anew before its press, by opening its
+/// menu. Text that is selected right now answers for Copy, and for Cut when it
+/// can be edited, so those stay quick. Without a selection the app still
+/// decides: some editors cut or copy the whole line then.
+fn needs_fresh_state(risk: Option<StaleRisk>, text: Option<FocusedText>) -> bool {
+    let selected = text.filter(|text| text.selected > 0 && !text.password);
+    match risk {
+        None => false,
+        Some(StaleRisk::Copies) => selected.is_none(),
+        Some(StaleRisk::Cuts) => !selected.is_some_and(|text| text.editable),
+        Some(StaleRisk::Discards) => true,
+    }
+}
+
+/// `None` when the focus is not on a text in `window_id` that names its
+/// selection.
+unsafe fn focused_text(pid: i32, window_id: u32) -> Option<FocusedText> {
+    let element = crate::ax::bindings::focused_element_of_pid(pid)?;
+    set_messaging_timeout(element);
+    let text = (ax_get_window_id(element) == Some(window_id))
+        .then(|| super::type_text::selected_range(element))
+        .flatten()
+        .map(|(_, selected)| FocusedText {
+            selected,
+            editable: crate::ax::bindings::is_attribute_settable(element, "AXValue"),
+            password: ["AXRole", "AXSubrole"].iter().any(|attr| {
+                copy_string_attr(element, attr).as_deref() == Some("AXSecureTextField")
+            }),
+        });
+    CFRelease(element as CFTypeRef);
+    text
+}
+
 /// How long a disabled item gets to enable after its window becomes key, and
 /// how often it is re-read.
 const ENABLE_WAIT: Duration = Duration::from_millis(600);
@@ -848,11 +999,14 @@ fn add_key_window(result: &mut ToolResult, key: Option<u32>) {
 /// all its items stay enabled after the app was told it is inactive again,
 /// and AX still accepts the press, but the command finds no key window to act
 /// on. So the app is made active inside for an enabled item too, confirmed,
-/// or nothing is pressed.
+/// or nothing is pressed. Its enabled state can also be left over from before
+/// the last action; where that does harm (see [`StaleRisk`]) the menu is opened
+/// for an enabled item as well, and what the app then says counts.
 unsafe fn invoke_path_in_background(
     pid: i32,
     window_id: u32,
     path: &[String],
+    by_shortcut: bool,
     admission: &PressAdmission,
     menu_left_open: &mut bool,
 ) -> Result<PressedItem, BackgroundPressError> {
@@ -878,6 +1032,9 @@ unsafe fn invoke_path_in_background(
     let target = target.map_err(BackgroundPressError::Other)?;
     set_messaging_timeout(target);
     let is_save = item_is_save(target);
+    let key = ItemKey::read(target);
+    let risk = key.stale_risk();
+    let mut refresh = false;
     let mut primed = false;
     // The activation record may have gone out even when a later make-key
     // record failed, so the defocus is owed whenever the records were tried.
@@ -954,7 +1111,13 @@ unsafe fn invoke_path_in_background(
         set_messaging_timeout(app);
         let bound = (|| -> Result<Option<&'static str>, BackgroundPressError> {
             require_live_menu_window(app, window_id)?;
-            if !enabled {
+            // An item that became enabled during the wait above was validated
+            // just now.
+            refresh = enabled
+                && preparation != PressPreparation::Enable
+                && risk.is_some()
+                && needs_fresh_state(risk, focused_text(pid, window_id));
+            if !enabled || refresh {
                 return Ok(None);
             }
             let actions = copy_action_names(target);
@@ -971,7 +1134,13 @@ unsafe fn invoke_path_in_background(
         CFRelease(app as CFTypeRef);
         let Some(action) = bound? else {
             menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
-            return match press_in_opened_menus(pid, window_id, path, admission)? {
+            return match press_in_opened_menus(
+                pid,
+                window_id,
+                path,
+                by_shortcut.then_some(&key),
+                admission,
+            )? {
                 true => Ok(PressedItem {
                     is_save,
                     opened_menus: true,
@@ -1003,6 +1172,7 @@ unsafe fn invoke_path_in_background(
         pressed = result.is_ok(),
         unconfirmed = matches!(result, Err(BackgroundPressError::Unconfirmed(_))),
         elapsed_ms = started.elapsed().as_millis() as u64,
+        refreshed = refresh,
         "background menu command"
     );
     if let Some(before) = menus_before {
@@ -1130,10 +1300,14 @@ fn defocus_if_still_background(pid: i32, window_id: u32) {
 /// enable, and press it. `Ok(false)` when it stays disabled; the caller closes
 /// whatever menu is left open. Each opening and the press are admitted
 /// separately, and the window context is re-read right before the press.
+/// `shortcut` is the item's key when the caller asked for a key equivalent and
+/// not for a title: the item is then found again when opening its menu renamed
+/// it.
 unsafe fn press_in_opened_menus(
     pid: i32,
     window_id: u32,
     path: &[String],
+    shortcut: Option<&ItemKey>,
     admission: &PressAdmission,
 ) -> Result<bool, BackgroundPressError> {
     let app = AXUIElementCreateApplication(pid);
@@ -1181,7 +1355,16 @@ unsafe fn press_in_opened_menus(
             }
             std::thread::sleep(Duration::from_millis(80));
         }
-        let item = resolve(path)?;
+        let item = resolve(path).or_else(|error| {
+            let (Some(key), Some((_, above))) = (shortcut, path.split_last()) else {
+                return Err(error);
+            };
+            let level = resolve(above)?;
+            let item = renamed_item(level, key);
+            CFRelease(level as CFTypeRef);
+            item.inspect(|&item| set_messaging_timeout(item))
+                .ok_or(error)
+        })?;
         let waiting = std::time::Instant::now();
         wait_until_enabled(item);
         tracing::debug!(
@@ -1294,6 +1477,7 @@ pub(super) async fn run_in_background(
         .as_deref()
         .and_then(crate::apple_events::modified_time);
     let press_path = path.clone();
+    let by_shortcut = matches!(request, MenuRequest::KeyEquivalent(_));
     let outcome = run_admitted(mutation.clone(), move |admission| {
         let _key_focus = crate::key_focus_guard::protect(pid);
         let mut menu_left_open = false;
@@ -1306,7 +1490,14 @@ pub(super) async fn run_in_background(
             None
         };
         let result = unsafe {
-            invoke_path_in_background(pid, window_id, &press_path, admission, &mut menu_left_open)
+            invoke_path_in_background(
+                pid,
+                window_id,
+                &press_path,
+                by_shortcut,
+                admission,
+                &mut menu_left_open,
+            )
         };
         if let Some(scope) = scope {
             let posted = scope.posted_records();
@@ -1933,6 +2124,88 @@ mod tests {
         // An item that no longer exists took nothing.
         let gone = unconfirmed_press(crate::ax::bindings::kAXErrorInvalidUIElement);
         assert_eq!(gone.structured_content.unwrap()["status"], "refused");
+    }
+
+    #[test]
+    fn items_that_act_on_the_selection_or_take_something_away_are_known() {
+        use StaleRisk::{Copies, Cuts, Discards};
+        for (identifier, cmd_char, modifiers, risk) in [
+            ("cut:", "X", 0, Some(Cuts)),
+            ("", "x", 0, Some(Cuts)),
+            ("cut:", "", 0, Some(Cuts)),
+            ("copy:", "C", 0, Some(Copies)),
+            ("", "C", 0, Some(Copies)),
+            ("delete:", "", 0, Some(Discards)),
+            ("", "\u{8}", 0, Some(Discards)),
+            ("", "\u{7f}", 2, Some(Discards)),
+            ("undo:", "Z", 0, Some(Discards)),
+            ("", "Z", 1, Some(Discards)),
+            ("revertDocumentToSaved:", "", 0, Some(Discards)),
+            ("moveToTrash:", "", 0, Some(Discards)),
+            ("replaceAllAndFind:", "", 0, Some(Discards)),
+            // Unharmed by a leftover state, and as quick as before.
+            ("selectAll:", "A", 0, None),
+            ("paste:", "V", 0, None),
+            ("saveDocument:", "S", 0, None),
+            ("newDocument:", "N", 0, None),
+            ("performClose:", "W", 0, None),
+            // Words inside other words.
+            ("executeShortcut:", "", 0, None),
+            // Command-Shift-C and Command-Option-X are other commands.
+            ("orderFrontColorPanel:", "C", 1, None),
+            ("", "X", 2, None),
+            ("", "", 0, None),
+        ] {
+            assert_eq!(
+                stale_risk(identifier, cmd_char, modifiers),
+                risk,
+                "{identifier} {cmd_char:?} {modifiers}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renamed_item_is_found_by_its_shortcut_only_when_it_is_the_only_one() {
+        let key = |identifier: &str, cmd_char: &str, modifiers| ItemKey {
+            identifier: identifier.to_owned(),
+            cmd_char: cmd_char.to_owned(),
+            modifiers,
+        };
+        let undo = key("undo:", "Z", 0);
+        let redo = key("redo:", "Z", 1);
+        let plain = key("", "", 0);
+        let menu = [undo.clone(), redo.clone(), plain.clone()];
+        assert_eq!(undo.only_match(&menu), Some(0));
+        assert_eq!(redo.only_match(&menu), Some(1));
+        assert_eq!(undo.only_match(&menu[1..]), None);
+        assert_eq!(undo.only_match(&[undo.clone(), undo.clone()]), None);
+        assert_eq!(plain.only_match(&menu), None);
+    }
+
+    #[test]
+    fn only_text_selected_now_vouches_for_a_leftover_enabled_state() {
+        use StaleRisk::{Copies, Cuts, Discards};
+        let text = |selected, editable, password| {
+            Some(FocusedText {
+                selected,
+                editable,
+                password,
+            })
+        };
+        let selected = text(4, true, false);
+        assert!(!needs_fresh_state(Some(Cuts), selected));
+        assert!(!needs_fresh_state(Some(Copies), selected));
+        assert!(!needs_fresh_state(Some(Copies), text(4, false, false)));
+        // Text that cannot be edited cannot be cut.
+        assert!(needs_fresh_state(Some(Cuts), text(4, false, false)));
+        // Nothing selected, a password, or no text at all, such as files: the
+        // app decides.
+        for unsure in [text(0, true, false), text(4, true, true), None] {
+            assert!(needs_fresh_state(Some(Cuts), unsure), "{unsure:?}");
+            assert!(needs_fresh_state(Some(Copies), unsure), "{unsure:?}");
+        }
+        assert!(needs_fresh_state(Some(Discards), selected));
+        assert!(!needs_fresh_state(None, None));
     }
 
     #[test]

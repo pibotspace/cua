@@ -2436,7 +2436,7 @@ fn single_line_submit_body<'a>(role: &str, text: &'a str) -> Option<&'a str> {
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
+pub(super) unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     use crate::ax::bindings::{kAXValueCFRangeType, AXValueGetValue, AXValueRef};
     #[repr(C)]
     struct CfRange {

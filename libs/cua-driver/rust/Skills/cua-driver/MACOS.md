@@ -103,7 +103,11 @@ background bound to that window; use the foreground only for a command about
 the requested window's own document. The tool does not silently change
 documents to satisfy this check. An enabled item is pressed without opening its
 menu, after the app was told the window is key and reported itself active; an
-app that does not is refused with `window_not_key` and nothing is pressed. If the
+app that does not is refused with `window_not_key` and nothing is pressed.
+Exceptions are Cut, Copy, Delete, Undo, Redo, Revert, Replace and items like
+them: their enabled state can be left over from an earlier selection, and Cut
+with nothing selected would empty the clipboard. Their menu is opened first, so
+the app decides anew, unless text is selected for a Copy or Cut. If the
 app answers the press itself with an error, or not within 2 s, the result is
 `delivery_failed` with `effect:"unverifiable"`: it may still run the command,
 so read the window and do not repeat it. An item the app disables only because it is inactive (TextEdit's Edit >
