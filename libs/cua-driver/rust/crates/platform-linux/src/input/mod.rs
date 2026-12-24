@@ -15,6 +15,7 @@
 //! no-focus-steal contract.
 
 pub mod action;
+mod borrowed_keycode;
 /// Shared `delivery_mode` contract (background|foreground) — mirrors macOS
 /// `tools::DeliveryMode` and Windows `input::delivery`.
 pub mod delivery;
@@ -37,6 +38,7 @@ pub use mpx_keyboard::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
+use borrowed_keycode::RemappedKeycode;
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
 use std::cell::RefCell;
@@ -107,6 +109,7 @@ const PING_TIMEOUT: Duration = Duration::from_secs(1);
 /// looks a key up later than this after it was sent reads `NoSymbol`
 /// (pinned by `spare_keycode_restore_tests`).
 const SPARE_KEYCODE_IDLE: Duration = Duration::from_millis(150);
+const LAYOUT_CHANGED: &str = "the keyboard layout changed while the text was being typed";
 static PING_SERIAL: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Debug)]
@@ -3557,6 +3560,7 @@ fn connect_x11_for_input() -> Result<(RustConnection, usize)> {
     if let Some(reason) = crate::wayland::wayland_input_unavailable_reason() {
         bail!("{reason}");
     }
+    borrowed_keycode::return_orphans_once();
     let (conn, screen) = RustConnection::connect(None).map_err(|e| {
         anyhow!(
             "cannot inject input: X11 connection failed (DISPLAY={:?}): {e}",
@@ -3921,6 +3925,13 @@ fn type_text_with_preflight<G>(
     Ok(guards)
 }
 
+fn typed_so_far(typed: usize, text: &str, error: &anyhow::Error) -> anyhow::Error {
+    anyhow!(
+        "typed {typed} of {} characters: {error:#}",
+        text.chars().count()
+    )
+}
+
 fn type_text_in_spare_batches<G>(
     text: &str,
     mapping: &GetKeyboardMappingReply,
@@ -3955,9 +3966,15 @@ fn type_text_in_spare_batches<G>(
                 Some(key) => key,
                 None if spares > 0 && remapped == spares => break,
                 None => {
-                    let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
-                        anyhow::anyhow!("typed {typed} of {total} characters: {error:#}")
-                    })?;
+                    let (keycode, guard) = match remap(ch, &mut mapping) {
+                        Ok(borrowed) => borrowed,
+                        // Another program took one meanwhile: type what has
+                        // a keycode, then lend those to the rest.
+                        Err(_) if remapped > 0 => break,
+                        Err(error) => {
+                            bail!("typed {typed} of {total} characters: {error:#}")
+                        }
+                    };
                     remapped += 1;
                     guards.extend(guard);
                     resolved.insert(ch, (keycode, false));
@@ -3996,6 +4013,11 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
         &mapping,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
+            client
+                .borrow()
+                .borrowed
+                .check_still_bound(keycode)
+                .map_err(|error| typed_so_far(sent.get(), text, &error))?;
             client.borrow_mut().record_recipient(keycode);
             let pacing = client.borrow().pacing_for(keycode, pacing);
             let state = if needs_shift {
@@ -4088,6 +4110,11 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         &mapping,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
+            client
+                .borrow()
+                .borrowed
+                .check_still_bound(keycode)
+                .map_err(|error| typed_so_far(sent.get(), text, &error))?;
             client.borrow_mut().record_recipient(keycode);
             let pacing = client.borrow().pacing_for(keycode, pacing);
             let mut delivered = Delivered::default();
@@ -4661,6 +4688,37 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
         _ => anyhow::bail!("Unknown key: {key}"),
     };
     Ok(keysym)
+}
+
+/// An X server of a test's own, killed when it drops.
+#[cfg(test)]
+struct TestServer(std::process::Child);
+
+#[cfg(test)]
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(test)]
+fn spawn_test_server() -> (TestServer, String) {
+    use std::io::{BufRead, BufReader};
+    let mut server = TestServer(
+        std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("install xvfb to run X11 input tests"),
+    );
+    let mut number = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut number)
+        .unwrap();
+    let display = format!(":{}", number.trim());
+    (server, display)
 }
 
 #[cfg(test)]
@@ -5317,30 +5375,6 @@ mod key_name_alias_tests {
     }
 }
 
-/// A keycode we have *temporarily* rebound to host a keysym that is absent from
-/// the current X keyboard map (sparse/headless keymaps such as a minimal
-/// Xwayland). On drop it reinstates the keycode's original keysyms so the
-/// server's mapping is left exactly as we found it. The remap goes through
-/// `XChangeKeyboardMapping` on a spare keycode.
-pub(crate) struct RemappedKeycode<'a> {
-    conn: &'a RustConnection,
-    keycode: u8,
-    keysyms_per_keycode: u8,
-    original_keysyms: Vec<u32>,
-}
-
-impl Drop for RemappedKeycode<'_> {
-    fn drop(&mut self) {
-        let _ = self.conn.change_keyboard_mapping(
-            1,
-            self.keycode,
-            self.keysyms_per_keycode,
-            &self.original_keysyms,
-        );
-        let _ = self.conn.get_input_focus().map(|cookie| cookie.reply());
-    }
-}
-
 /// The spare keycodes one text has borrowed and when it last sent a key on
 /// one. They stay bound until [`SPARE_KEYCODE_IDLE`] after that key:
 /// `restore` waits out the rest of it, and so does dropping this.
@@ -5362,7 +5396,15 @@ impl<'a> BorrowedKeycodes<'a> {
     }
 
     fn contains(&self, keycode: u8) -> bool {
-        self.guards.iter().any(|guard| guard.keycode == keycode)
+        self.guards.iter().any(|guard| guard.keycode() == keycode)
+    }
+
+    /// Fail when `keycode` was borrowed and types something else by now.
+    fn check_still_bound(&self, keycode: u8) -> Result<()> {
+        match self.guards.iter().find(|guard| guard.keycode() == keycode) {
+            Some(guard) if !guard.is_bound()? => bail!(LAYOUT_CHANGED),
+            _ => Ok(()),
+        }
     }
 
     /// A key on `keycode` was just sent.
@@ -5380,7 +5422,7 @@ impl<'a> BorrowedKeycodes<'a> {
 
     fn restore(&mut self) {
         sleep(self.idle_left());
-        self.guards.clear();
+        borrowed_keycode::give_back(&mut self.guards);
         self.last_key = None;
     }
 }
@@ -5455,16 +5497,11 @@ fn keycode_for_keysym<'a>(
     }
 
     // Not in the map — fall back to remapping a spare keycode.
-    let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
-        conn.change_keyboard_mapping(1, spare, per, new)?;
-        let guard = RemappedKeycode {
-            conn,
-            keycode: spare,
-            keysyms_per_keycode: per,
-            original_keysyms: original.to_vec(),
-        };
-        let _ = conn.get_input_focus()?.reply();
-        Ok(guard)
+    let (keycode, guard) = borrowed_keycode::with_server(conn, || {
+        borrowed_keycode::note_taken(conn, mapping)?;
+        reserve_spare_keycode(mapping, keysym, |spare, _, original, new| {
+            RemappedKeycode::bind(conn, spare, original, new)
+        })
     })
     .with_context(|| {
         format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")

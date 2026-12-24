@@ -249,6 +249,31 @@ consumed, so retry the same capture-bound click with
 `background` rung is focus-dependent for non-editable widgets; that's the one
 genuine background limitation, and `foreground` is the documented escalation.)
 
+**Text into an element (`element_token`) is judged by what the element holds
+afterwards.** In the background `type_text` writes through accessibility. With
+`delivery_mode:"foreground"` on X11 it focuses the element and types real keys;
+they insert at the caret or replace what is selected. A field's whole text
+counts as selected only when this driver's last input selected it (ctrl+a, a
+triple click): GTK entries select all of it by themselves on focus. `selection`
+says `replaced` or `dropped` when text was selected before. On Wayland only
+browsers get real keys there. Firefox accepts an accessibility write and drops it: such text comes back as an error with
+`code: "delivery_failed"` and `effect: "suspected_noop"`. The app may still take
+it late, so read the field, then type in the foreground. `set_value` types over
+such a field itself where real keys are possible.
+
+**A foreground key or shortcut with an element needs that element to show the
+focus.** The window comes forward first; if the element is still not focused,
+nothing is sent and the code is `target_focus_unconfirmed`.
+
+**Characters the keyboard map lacks borrow unused keycodes on X11**, which go
+back when the call ends, also when it is cancelled or times out. If the driver
+is killed meanwhile, the next one gives them back before its first input. When
+the layout is loaded anew while text is typed, typing stops with
+`typed N of M characters`: read the field before typing the rest.
+
+The parts of a web date or time field read as what they show ("05"), and have
+no value while they are empty.
+
 ## Wayland
 
 Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It

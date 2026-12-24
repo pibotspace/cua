@@ -372,27 +372,6 @@ impl Tool for HotkeyTool {
             }
         }
 
-        // Foreground: GrabFocus the addressed element up front. Background
-        // does it inside `background_key_route`, under the focus guard.
-        if let Some(element) = token.clone().filter(|_| delivery.is_foreground()) {
-            let element_index = element.index;
-            let focused =
-                tokio::task::spawn_blocking(move || crate::atspi::focus_token(pid, &element)).await;
-            match focused {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
-                    return ToolResult::error(format!(
-                        "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                    ))
-                }
-                Ok(Err(error)) => {
-                    return stale_observed_element("hotkey", element_index, &error)
-                        .unwrap_or_else(|| ToolResult::error(error.to_string()))
-                }
-                Err(error) => return ToolResult::error(format!("Task error: {error}")),
-            }
-        }
-
         // ── px form: pixel-click to focus, then the combo acts on the focused field ──
         // (e.g. Ctrl+V into a Chromium input). Reuses click's translation +
         // delivery_mode; after it, deliver the combo via the plain background path
@@ -419,6 +398,11 @@ impl Tool for HotkeyTool {
             }
         };
         let deliver_fg = delivery.is_foreground();
+        // The addressed element takes the focus inside the foreground
+        // transaction: a toolkit may show it only in the active window. The
+        // background way does it in `background_key_route`, under the focus
+        // guard.
+        let focus_target = token.clone().filter(|_| deliver_fg);
         let cursor_id = resolve_cursor_key(&args);
 
         let result = spawn_blocking_bounded(
@@ -435,7 +419,12 @@ impl Tool for HotkeyTool {
                         pid,
                         xid,
                         crate::interaction::session_policy().key,
-                        || crate::wayland::hotkey_focused(&combo),
+                        || {
+                            if let Some(element) = &focus_target {
+                                crate::atspi::focus_token_in_front(pid, element)?;
+                            }
+                            crate::wayland::hotkey_focused(&combo)
+                        },
                     )
                     .map(|()| KeyRoute::Synthetic);
                 }
@@ -449,7 +438,12 @@ impl Tool for HotkeyTool {
                         xid,
                         crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().key,
-                        || crate::input::send_key_xtest(&key, &m),
+                        || {
+                            if let Some(element) = &focus_target {
+                                crate::atspi::focus_token_in_front(pid, element)?;
+                            }
+                            crate::input::send_key_xtest(&key, &m)
+                        },
                     )
                     .map(|((), report)| KeyRoute::Foreground(report));
                 }
@@ -468,7 +462,9 @@ impl Tool for HotkeyTool {
                 route,
                 mode_label,
             ),
-            Ok(Err(e)) => input_error_result(e),
+            Ok(Err(e)) => resolved_element_index
+                .and_then(|index| stale_observed_element("hotkey", index, &e))
+                .unwrap_or_else(|| input_error_result(e)),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

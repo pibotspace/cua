@@ -379,12 +379,7 @@ impl Tool for PressKeyTool {
                     crate::interaction::session_policy().key,
                     || {
                         if let Some(element) = &element {
-                            if !crate::atspi::focus_token(pid, element)? {
-                                anyhow::bail!(
-                                    "AT-SPI Component.GrabFocus returned false for element {}",
-                                    element.index
-                                );
-                            }
+                            crate::atspi::focus_token_in_front(pid, element)?;
                         }
                         match chord {
                             Some(keys) => crate::wayland::hotkey_focused(&keys),
@@ -400,7 +395,7 @@ impl Tool for PressKeyTool {
                 )),
                 Ok(Err(e)) => resolved_element_index
                     .and_then(|idx| stale_observed_element("press_key", idx, &e))
-                    .unwrap_or_else(|| ToolResult::error(e.to_string())),
+                    .unwrap_or_else(|| input_error_result(e)),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -416,49 +411,45 @@ impl Tool for PressKeyTool {
             "press_key",
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
-            if resolved_element_index.is_none()
-                && mods.is_empty()
-                && is_enter_key(&key_for_task)
-                && inject_terminal_input(pid, xid, "\n")?
-            {
-                return Ok(KeyRoute::Terminal);
-            }
-            let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-            // foreground: activate the window first, then inject a REAL key via
-            // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
-            // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
-            // it delivers to the now-focused window. background = real key
-            // events through the XI2 virtual master keyboard (no focus steal),
-            // else direct XSendEvent for apps that accept it.
-            if deliver_fg {
-                return crate::interaction::with_x11_foreground(
-                    xid,
-                    crate::input::ForegroundOptions::keyboard(),
-                    crate::interaction::session_policy().key,
-                    || {
-                        if let Some(element) = &token {
-                            let element_index = element.index;
-                            if !crate::atspi::focus_token(pid, element)? {
-                                anyhow::bail!(
-                                    "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                                );
+                if resolved_element_index.is_none()
+                    && mods.is_empty()
+                    && is_enter_key(&key_for_task)
+                    && inject_terminal_input(pid, xid, "\n")?
+                {
+                    return Ok(KeyRoute::Terminal);
+                }
+                let m: Vec<&str> = mods.iter().map(String::as_str).collect();
+                // foreground: activate the window first, then inject a REAL key via
+                // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
+                // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
+                // it delivers to the now-focused window. background = real key
+                // events through the XI2 virtual master keyboard (no focus steal),
+                // else direct XSendEvent for apps that accept it.
+                if deliver_fg {
+                    return crate::interaction::with_x11_foreground(
+                        xid,
+                        crate::input::ForegroundOptions::keyboard(),
+                        crate::interaction::session_policy().key,
+                        || {
+                            if let Some(element) = &token {
+                                crate::atspi::focus_token_in_front(pid, element)?;
                             }
-                        }
-                        crate::input::send_key_xtest(&key_for_task, &m)
-                    },
+                            crate::input::send_key_xtest(&key_for_task, &m)
+                        },
+                    )
+                    .map(|((), report)| KeyRoute::Foreground(report));
+                }
+                background_key_route(
+                    &cursor_id,
+                    pid,
+                    xid,
+                    px_target,
+                    &key_for_task,
+                    &m,
+                    token.as_ref(),
                 )
-                .map(|((), report)| KeyRoute::Foreground(report));
-            }
-            background_key_route(
-                &cursor_id,
-                pid,
-                xid,
-                px_target,
-                &key_for_task,
-                &m,
-                token.as_ref(),
-            )
-        })
+            },
+        )
         .await;
         let mode_label = if deliver_fg {
             "foreground"
@@ -467,7 +458,9 @@ impl Tool for PressKeyTool {
         };
         match result {
             Ok(Ok(route)) => key_route_result(&format!("Pressed key '{key}'"), route, mode_label),
-            Ok(Err(e)) => input_error_result(e),
+            Ok(Err(e)) => resolved_element_index
+                .and_then(|idx| stale_observed_element("press_key", idx, &e))
+                .unwrap_or_else(|| input_error_result(e)),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

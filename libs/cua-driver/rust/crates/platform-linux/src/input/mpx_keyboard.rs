@@ -733,6 +733,9 @@ fn deliver(
 
         let confirm_at = confirm_points(steps);
         for (sent, step) in steps.iter().enumerate() {
+            if step.press {
+                borrowed.check_still_bound(step.x_keycode())?;
+            }
             delivery.write(*step)?;
             borrowed.mark_sent(step.x_keycode());
             let pacing = if borrowed.contains(step.x_keycode()) {

@@ -306,14 +306,17 @@ fn pid_window_guarded<T: Tool + 'static>(
     (candidates, point_resolver, fallback_resolver, snapshot_resolver, token_pid_resolver): &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
     Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_point_resolver(point_resolver.clone())
-            .with_fallback_resolver(fallback_resolver.clone())
-            .with_snapshot_resolver(snapshot_resolver.clone())
-            .with_token_pid_resolver(token_pid_resolver.clone())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
+        PidOnlyWindowTargetGuard::new(
+            Box::new(super::made_selection::NotesSelection(tool)),
+            candidates.clone(),
+        )
+        .with_point_resolver(point_resolver.clone())
+        .with_fallback_resolver(fallback_resolver.clone())
+        .with_snapshot_resolver(snapshot_resolver.clone())
+        .with_token_pid_resolver(token_pid_resolver.clone())
+        .with_not_found_note(Arc::new(|pid| {
+            crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
+        })),
     )
 }
 
@@ -1501,6 +1504,15 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
         }
         return refusal;
     }
+    if e.is::<crate::atspi::FocusUnconfirmed>() {
+        return ToolResult::error(text.clone()).with_structured(json!({
+            "code": crate::atspi::FocusUnconfirmed::CODE,
+            "detail": text,
+            "effect": "refused",
+            "dispatched": false,
+            "suggestion": "Focus the element with a pixel click (x, y), or address its window without an element, then retry.",
+        }));
+    }
     match crate::input::foreground::error_code(&e) {
         Some(code) if text.ends_with(crate::wayland::NOTHING_TYPED) => {
             ToolResult::error(text.clone()).with_structured(json!({
@@ -1527,6 +1539,18 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
         })),
         None => linux_input_error(e),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_element_without_the_focus_is_refused_with_its_own_code() {
+    let error = crate::atspi::FocusUnconfirmed::new(4, Some("not supported".to_owned()));
+    // The foreground transaction may add a note about the prior focus.
+    let noted = anyhow::Error::from(error).context("the prior focus also could not be restored");
+    let refused = input_error_result(noted).structured_content.unwrap();
+    assert_eq!(refused["code"], "target_focus_unconfirmed");
+    assert_eq!(refused["effect"], "refused");
+    assert_eq!(refused["dispatched"], false);
 }
 
 #[cfg(test)]

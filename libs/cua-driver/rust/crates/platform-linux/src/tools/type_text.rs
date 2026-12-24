@@ -11,6 +11,11 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::{fs, sync::Arc};
 
+use crate::atspi::{
+    native::{Contents, Selected},
+    TokenElement,
+};
+
 use super::impl_::{
     announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, background_keyboard_refusal,
     background_virtual_text, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
@@ -23,7 +28,7 @@ use super::impl_::{
     refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
     stale_observed_element, text_typing_budget, unavailable_chromium_background,
     unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
-    values_agree, with_cleanup_warning, KeyRoute, ToolState,
+    with_cleanup_warning, KeyRoute, ToolState,
 };
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
@@ -178,97 +183,479 @@ fn type_text_structured_electron(text_len: usize) -> Value {
     })
 }
 
-/// [`type_text_ax_result`] for an element-addressed insert: the snapshot
-/// object is read back (as `set_value` does) and, when the typed text is now
-/// part of its value, the result is `effect: confirmed` with a
-/// `value_readback` evidence item instead of `unverifiable`.
-async fn type_text_ax_result_verified(
+/// The accessibility write into the token's own element, judged by what the
+/// element holds afterwards. `Ok` ends the call: the text arrived, may have
+/// arrived, or was accepted and never showed. `Err` when nothing was written.
+async fn write_to_token(
     pid: u32,
-    token: crate::atspi::TokenElement,
+    token: &TokenElement,
     text: &str,
-    route: &str,
-) -> ToolResult {
-    let text_len = text.chars().count();
-    if is_chromium_embedder(pid) {
-        return type_text_ax_result(pid, text_len, route);
+    delivery: crate::input::delivery::DeliveryMode,
+) -> anyhow::Result<ToolResult> {
+    let (target, text_at) = (token.clone(), text.to_owned());
+    let written = tokio::task::spawn_blocking(move || {
+        let before = crate::atspi::read_contents_token(&target);
+        crate::atspi::type_into_token(pid, &target, &text_at)?;
+        let after = crate::atspi::contents_after_write(&target, before.as_ref(), &text_at);
+        anyhow::Ok(WriteSeen {
+            before,
+            after,
+            selected: Selected::Nothing,
+        })
+    })
+    .await?;
+    match written {
+        Ok(seen) => {
+            let sent = type_text_ax_result(pid, text.chars().count(), "via targeted AT-SPI");
+            // Chromium may show a write its page never got, so there only a
+            // text that did not even show says something.
+            let echoes = is_chromium_embedder(pid);
+            Ok(seen.judge(token, text, sent, echoes))
+        }
+        // Sent and failed: the text may be in the field. Report that instead
+        // of letting a later key route type it twice.
+        Err(error) if crate::atspi::input_may_have_landed(&error) => {
+            Ok(atspi_text_outcome_unknown(delivery, &error))
+        }
+        Err(error) => Err(error),
     }
-    let idx = token.index;
-    let readback = tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&token))
-        .await
-        .ok()
-        .flatten();
-    type_text_readback_result(pid, idx, text, route, readback)
 }
 
-/// The typed text is confirmed when the element's fresh value contains it
-/// (an insert at the caret) or agrees with it numerically (a spin button
-/// that reformats "-40" as "-40.0").
-fn type_text_readback_result(
-    pid: u32,
-    idx: usize,
-    text: &str,
-    route: &str,
-    readback: Option<String>,
-) -> ToolResult {
-    let text_len = text.chars().count();
-    match readback {
-        Some(seen)
-            if !text.trim().is_empty() && (seen.contains(text) || values_agree(text, &seen)) =>
-        {
-            let shown: String = seen.chars().take(200).collect();
-            ToolResult::text(format!(
-                "Typed {text_len} character(s) into element [{idx}] ({route}); it reads back '{shown}'."
-            ))
-            .with_structured(json!({
-                "path": "ax",
-                "characters": text_len,
-                "verified": true,
-                "effect": "confirmed",
-                "readback": shown,
-                "evidence": [{
-                    "kind": "value_readback",
-                    "detail": format!("element [{idx}] reads back the typed text"),
-                }],
-            }))
-        }
-        Some(seen) => {
-            let mut result = type_text_ax_result(pid, text_len, route);
-            let shown: String = seen.chars().take(200).collect();
-            if let Some(structured) = result.structured_content.as_mut() {
-                structured["readback"] = json!(shown);
-            }
-            result
-                .content
-                .push(cua_driver_core::protocol::Content::text(format!(
-                    "The element reads back '{shown}', which does not contain the typed text; \
-                 confirm with get_window_state."
-                )));
-            result
-        }
-        None => type_text_ax_result(pid, text_len, route),
+/// What the token's element held before and after text was sent to it.
+struct WriteSeen {
+    before: Option<Contents>,
+    after: Option<Contents>,
+    selected: Selected,
+}
+
+impl WriteSeen {
+    /// [`Self::compare`], and what became of the text that was selected.
+    fn judge(self, token: &TokenElement, text: &str, sent: ToolResult, echoes: bool) -> ToolResult {
+        let (selection, note) = match self.selected {
+            Selected::Nothing => return self.compare(token, text, sent, echoes),
+            Selected::Replaced => ("replaced", "The keys went over the selected text."),
+            Selected::Dropped => (
+                "dropped",
+                "Text was selected, but not by this driver, so the keys went in at the caret \
+                 instead of replacing it. Use set_value to replace the whole value.",
+            ),
+        };
+        let mut result = self.compare(token, text, sent, echoes);
+        result.structured_content.get_or_insert_with(|| json!({}))["selection"] = json!(selection);
+        result
+            .content
+            .push(cua_driver_core::protocol::Content::text(note.to_owned()));
+        result
     }
+
+    /// `sent`, the result of the route that sent `text`, with what the
+    /// element shows: confirmed when it holds the text now, an error when its
+    /// text is still exactly the old one. Some toolkits answer an
+    /// accessibility write with success and drop it, and keys can end up
+    /// elsewhere. A password is never quoted.
+    fn compare(
+        self,
+        token: &TokenElement,
+        text: &str,
+        mut sent: ToolResult,
+        echoes: bool,
+    ) -> ToolResult {
+        let (Some(before), Some(after)) = (self.before, self.after) else {
+            return sent;
+        };
+        if text.is_empty() || sent.is_error == Some(true) {
+            return sent;
+        }
+        let idx = token.index;
+        let quote = |held: Option<String>| {
+            held.filter(|_| !token.is_password())
+                .map(|held| held.chars().take(200).collect::<String>())
+        };
+        // Without readable text an unchanged element proves nothing: a spin
+        // button keeps its number until the text is committed.
+        if before.text.is_some() && before == after {
+            // Keys can do their work and leave the same text: Return sends a
+            // message and empties its field, and a date part is typed over.
+            let by_keys = sent
+                .structured_content
+                .as_ref()
+                .is_some_and(|sent| sent["path"] != "ax");
+            let may_look_the_same = text.contains(['\n', '\r', '\t']) || after.agrees(text);
+            return if by_keys && may_look_the_same {
+                sent
+            } else {
+                text_not_taken_result(idx, sent, quote(token.shown(after)))
+            };
+        }
+        if echoes || token.is_password() {
+            return sent;
+        }
+        let held = after.text.as_ref().map(|(held, _)| held.as_str());
+        let has_text = held.is_some_and(|held| held.contains(text));
+        let arrived = !text.trim().is_empty()
+            && (has_text || after.agrees(text))
+            && shows_new_text(&before, &after, text, self.selected);
+        let shown = if has_text {
+            quote(held.map(str::to_owned))
+        } else {
+            quote(token.shown(after))
+        };
+        let Some(shown) = shown else {
+            return sent;
+        };
+        let structured = sent.structured_content.get_or_insert_with(|| json!({}));
+        structured["readback"] = json!(shown);
+        if !arrived {
+            sent.content
+                .push(cua_driver_core::protocol::Content::text(format!(
+                    "The element reads back '{shown}', which is not its old text with the typed \
+                     text added; confirm with get_window_state."
+                )));
+            return sent;
+        }
+        structured["verified"] = json!(true);
+        structured["effect"] = json!("confirmed");
+        let evidence = json!({
+            "kind": "value_readback",
+            "detail": format!("element [{idx}] reads back the typed text"),
+        });
+        match structured["evidence"].as_array_mut() {
+            Some(items) => items.push(evidence),
+            None => structured["evidence"] = json!([evidence]),
+        }
+        sent.content = vec![cua_driver_core::protocol::Content::text(format!(
+            "Typed {} character(s) into element [{idx}]; it reads back '{shown}'.",
+            text.chars().count()
+        ))];
+        sent
+    }
+}
+
+/// Whether the typed text in `after` is new, and not one that `before` held
+/// already beside something else that was typed. An input method can turn the
+/// keys of a text it is to compose into other characters, so a text beyond
+/// ASCII must be the only change.
+fn shows_new_text(before: &Contents, after: &Contents, text: &str, selected: Selected) -> bool {
+    let (Some((old, old_len)), Some((new, new_len))) = (&before.text, &after.text) else {
+        return true;
+    };
+    if text.is_ascii() {
+        return new.matches(text).count() > old.matches(text).count() || after.agrees(text);
+    }
+    // Only the start of a long text is read.
+    let whole = |text: &str, len: i32| i32::try_from(text.chars().count()) == Ok(len);
+    if !whole(old, *old_len) || !whole(new, *new_len) {
+        return false;
+    }
+    // An editor may keep a line break of its own at the end.
+    let old = old.trim_end_matches('\n');
+    let new = new.trim_end_matches('\n');
+    let text = text.trim_end_matches('\n');
+    new.char_indices().any(|(at, _)| {
+        let Some(end) = new[at..].strip_prefix(text) else {
+            return false;
+        };
+        let start = &new[..at];
+        let kept = start.len() + end.len();
+        old.starts_with(start)
+            && old.ends_with(end)
+            && if selected == Selected::Replaced {
+                kept < old.len()
+            } else {
+                kept == old.len()
+            }
+    })
+}
+
+/// The error when the element still holds its old text after `sent`. It may
+/// still take the text, so this is no refusal: read before typing again.
+fn text_not_taken_result(idx: usize, sent: ToolResult, readback: Option<String>) -> ToolResult {
+    let mut structured = sent.structured_content.unwrap_or_else(|| json!({}));
+    let by_accessibility = structured["path"] == "ax";
+    structured["code"] = json!("delivery_failed");
+    structured["verified"] = json!(false);
+    structured["effect"] = json!("suspected_noop");
+    if let Some(readback) = readback {
+        structured["readback"] = json!(readback);
+    }
+    let mut message = format!(
+        "type_text: the text was sent to element [{idx}], but the element still holds what it \
+         held before, so the text probably did not arrive. Read the field before typing again."
+    );
+    if by_accessibility {
+        structured["escalation"] = json!({
+            "recommended": "foreground",
+            "reason": "the element accepted the accessibility write without taking the text; \
+                       delivery_mode:\"foreground\" types real keys into it",
+        });
+        message.push_str(" delivery_mode:\"foreground\" types real keys into it.");
+    }
+    ToolResult::error(message).with_structured(structured)
+}
+
+/// Inside a foreground transaction: focus the token's element, when there is
+/// one, and type real keys with `type_keys`. `keys_started` tells a failure
+/// before the first key from one after it.
+fn type_keys_into(
+    pid: u32,
+    token: Option<&TokenElement>,
+    text: &str,
+    keys_started: &std::sync::atomic::AtomicBool,
+    type_keys: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<WriteSeen> {
+    let selected = match token {
+        Some(token) => {
+            let ours = super::made_selection::made_in(pid);
+            crate::atspi::focus_token_for_keys(pid, token, ours)?
+        }
+        None => Selected::Nothing,
+    };
+    let before = token.and_then(crate::atspi::read_contents_token);
+    keys_started.store(true, std::sync::atomic::Ordering::SeqCst);
+    type_keys()?;
+    let after =
+        token.and_then(|token| crate::atspi::contents_after_write(token, before.as_ref(), text));
+    Ok(WriteSeen {
+        before,
+        after,
+        selected,
+    })
 }
 
 #[cfg(test)]
 mod type_text_readback_tests {
     use super::*;
+    use crate::atspi::{snapshot::CachedElement, AtspiIdentity, WindowProof};
+
+    fn token(role: &str) -> TokenElement {
+        let observed = CachedElement {
+            key: 1,
+            identity: AtspiIdentity {
+                bus_name: ":1.7".into(),
+                path: "/text".into(),
+                frame_bus_name: ":1.7".into(),
+                frame_path: "/window".into(),
+            },
+            object_ref: None,
+            role: role.into(),
+            disabled: false,
+            in_web_content: false,
+            bounds: None,
+        };
+        TokenElement::new(3, observed, WindowProof::NotRequired)
+    }
+
+    fn holds(text: &str) -> Option<Contents> {
+        Some(Contents {
+            text: Some((text.into(), text.len() as i32)),
+            ..Default::default()
+        })
+    }
+
+    fn judged(
+        role: &str,
+        text: &str,
+        before: Option<Contents>,
+        after: Option<Contents>,
+    ) -> ToolResult {
+        let sent = ToolResult::text("Typed.").with_structured(type_text_structured("ax", 2, false));
+        let selected = Selected::Nothing;
+        WriteSeen {
+            before,
+            after,
+            selected,
+        }
+        .judge(&token(role), text, sent, false)
+    }
 
     #[test]
-    fn typed_text_is_confirmed_only_when_read_back() {
-        let confirmed =
-            type_text_readback_result(1, 3, "-40", "via targeted AT-SPI", Some("-40.0".into()));
-        let s = confirmed.structured_content.clone().unwrap();
+    fn typed_text_is_confirmed_only_when_it_shows_after_the_write() {
+        let confirmed = judged("entry", "ab", holds("xxyy"), holds("xxabyy"));
+        assert_ne!(confirmed.is_error, Some(true));
+        let s = confirmed.structured_content.unwrap();
         assert_eq!(s["effect"], "confirmed");
         assert_eq!(s["verified"], true);
         assert_eq!(s["evidence"][0]["kind"], "value_readback");
-        let contained = type_text_readback_result(1, 3, "ab", "r", Some("xxabyy".into()));
-        assert_eq!(contained.structured_content.unwrap()["effect"], "confirmed");
-        let mismatch = type_text_readback_result(1, 3, "ab", "r", Some("zz".into()));
-        let s = mismatch.structured_content.unwrap();
+
+        let other = judged("entry", "ab", holds("xx"), holds("zz"));
+        assert_ne!(other.is_error, Some(true));
+        let s = other.structured_content.unwrap();
         assert_eq!(s["effect"], "unverifiable");
         assert_eq!(s["readback"], "zz");
-        let blind = type_text_readback_result(1, 3, "ab", "r", None);
-        assert_eq!(blind.structured_content.unwrap()["effect"], "unverifiable");
+
+        for blind in [
+            judged("entry", "ab", None, holds("ab")),
+            judged("entry", "ab", holds("x"), None),
+        ] {
+            assert_eq!(blind.structured_content.unwrap()["effect"], "unverifiable");
+        }
+    }
+
+    #[test]
+    fn a_write_that_leaves_the_old_text_is_an_error_even_if_it_was_there_already() {
+        for old in ["", "zz", "ab"] {
+            let dropped = judged("entry", "ab", holds(old), holds(old));
+            assert_eq!(dropped.is_error, Some(true), "{old}");
+            let s = dropped.structured_content.unwrap();
+            assert_eq!(s["code"], "delivery_failed");
+            assert_eq!(s["effect"], "suspected_noop");
+            assert_eq!(s["escalation"]["recommended"], "foreground");
+        }
+    }
+
+    #[test]
+    fn keys_that_leave_the_same_text_are_a_failure_only_when_it_should_differ() {
+        let typed = |text: &str, held: &str| {
+            let sent = ToolResult::text("Typed.").with_structured(type_text_structured(
+                "key_events_fg",
+                2,
+                false,
+            ));
+            let (before, after) = (holds(held), holds(held));
+            let selected = Selected::Nothing;
+            WriteSeen {
+                before,
+                after,
+                selected,
+            }
+            .judge(&token("entry"), text, sent, false)
+        };
+        for (text, held) in [("hello\n", ""), ("\t", "ab"), ("05", "05")] {
+            let same = typed(text, held);
+            assert_ne!(same.is_error, Some(true), "{text:?}");
+            let s = same.structured_content.unwrap();
+            assert_eq!(s["effect"], "unverifiable", "{text:?}");
+        }
+        let lost = typed("hello", "");
+        assert_eq!(lost.is_error, Some(true));
+        let s = lost.structured_content.unwrap();
+        assert_eq!(s["code"], "delivery_failed");
+        // The keys were the foreground already.
+        assert!(s.get("escalation").is_none(), "{s}");
+    }
+
+    #[test]
+    fn a_spin_button_that_waits_for_the_commit_is_no_failure() {
+        let number = |number: &str, text: Option<&str>| {
+            Some(Contents {
+                number: Some(number.into()),
+                text: text.map(|text| (text.into(), text.len() as i32)),
+                ..Default::default()
+            })
+        };
+        let waiting = judged(
+            "spin button",
+            "-40",
+            number("0.0", Some("0")),
+            number("0.0", Some("-40")),
+        );
+        assert_eq!(waiting.structured_content.unwrap()["effect"], "confirmed");
+        // Its text cannot be read: the old number proves nothing.
+        let unread = judged(
+            "spin button",
+            "-40",
+            number("0.0", None),
+            number("0.0", None),
+        );
+        assert_ne!(unread.is_error, Some(true));
+        assert_eq!(unread.structured_content.unwrap()["effect"], "unverifiable");
+    }
+
+    #[test]
+    fn a_selection_that_was_there_before_is_accounted_for() {
+        for (selected, says) in [
+            (Selected::Replaced, "replaced"),
+            (Selected::Dropped, "dropped"),
+        ] {
+            let sent =
+                ToolResult::text("Typed.").with_structured(json!({ "path": "key_events_fg" }));
+            let (before, after) = (holds("old"), holds("old new"));
+            let seen = WriteSeen {
+                before,
+                after,
+                selected,
+            };
+            let s = seen
+                .judge(&token("entry"), " new", sent, false)
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                (&s["selection"], &s["effect"]),
+                (&json!(says), &json!("confirmed"))
+            );
+        }
+    }
+
+    #[test]
+    fn other_characters_than_the_typed_ones_are_never_confirmed() {
+        let effect = |text: &str, old: &str, new: &str, selected| {
+            let sent =
+                ToolResult::text("Typed.").with_structured(type_text_structured("k", 2, false));
+            let count = |held: &str| {
+                Some(Contents {
+                    text: Some((held.into(), held.chars().count() as i32)),
+                    ..Default::default()
+                })
+            };
+            WriteSeen {
+                before: count(old),
+                after: count(new),
+                selected,
+            }
+            .judge(&token("entry"), text, sent, false)
+            .structured_content
+            .unwrap()["effect"]
+                .clone()
+        };
+        use Selected::{Dropped, Nothing, Replaced};
+        for (text, old, new, selected) in [
+            ("\u{4f60}\u{597d}", "", "\u{4f60}\u{597d}", Nothing),
+            ("\u{4f60}\u{597d}", "ab", "a\u{4f60}\u{597d}b", Nothing),
+            ("\u{4f60}", "\u{4f60}", "\u{4f60}\u{4f60}", Dropped),
+            ("\u{e9}", "abc", "\u{e9}c", Replaced),
+            ("\u{4f60}", "", "\u{4f60}\n", Nothing),
+            ("ab", "ab", "abab", Nothing),
+        ] {
+            assert_eq!(effect(text, old, new, selected), "confirmed", "{old} {new}");
+        }
+        for (text, old, new, selected) in [
+            // It was there before, and the keys became something else.
+            ("\u{4f60}", "\u{4f60}", "\u{4f60}ni", Nothing),
+            ("ab", "ab", "abx", Nothing),
+            // Something came with it, or went.
+            ("\u{4f60}", "", "\u{4f60}x", Nothing),
+            ("\u{4f60}", "abc", "\u{4f60}", Nothing),
+            ("\u{4f60}\u{597d}", "", "\u{4f60}", Nothing),
+        ] {
+            assert_eq!(
+                effect(text, old, new, selected),
+                "unverifiable",
+                "{old} {new}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_only_is_listed_and_refused_in_the_background() {
+        let tool = TypeTextTool {
+            state: ToolState::new(),
+        };
+        assert!(tool.def().input_schema["properties"]["keys_only"].is_object());
+        let args = json!({ "pid": 1, "text": "a", "keys_only": true });
+        let refused = tool.invoke(args).await;
+        assert_eq!(
+            refused.structured_content.unwrap()["code"],
+            "invalid_arguments"
+        );
+    }
+
+    #[test]
+    fn a_password_is_never_quoted() {
+        for (before, after) in [("", "secret"), ("secret", "secret")] {
+            let result = judged("password text", "secret", holds(before), holds(after));
+            let wire = serde_json::to_string(&result).unwrap();
+            assert!(!wire.contains("secret"), "{wire}");
+        }
     }
 }
 
@@ -290,6 +677,70 @@ fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
     }
     ToolResult::text(format!("Typed {text_len} character(s) ({route})."))
         .with_structured(type_text_structured("ax", text_len, false))
+}
+
+/// Whether a foreground attempt failed before its first key: it never got to
+/// them, or the error itself says that nothing was typed.
+fn no_key_was_sent(keys_started: &std::sync::atomic::AtomicBool, error: &anyhow::Error) -> bool {
+    !keys_started.load(std::sync::atomic::Ordering::SeqCst)
+        || format!("{error:#}").ends_with(crate::wayland::NOTHING_TYPED)
+        || format!("{error:#}").contains("typed 0 of ")
+}
+
+/// How [`crate::input`] says that a character found no keycode to borrow.
+const NO_SPARE_KEYCODE: &str = "no spare keycode";
+
+/// A text refused before its first key, for want of a free keycode.
+fn no_spare_keycode_result(error: &anyhow::Error) -> ToolResult {
+    let detail = format!("{error:#}");
+    ToolResult::error(format!("{detail}. No key was sent.")).with_structured(json!({
+        "code": "no_spare_keycode",
+        "detail": detail,
+        "effect": "none",
+    }))
+}
+
+/// The error of a text whose keys had started: part of it may be there, so
+/// this never says that nothing happened, whatever the error itself is about.
+fn keys_failed_result(error: anyhow::Error) -> ToolResult {
+    let text = format!(
+        "{error:#}. Part of the text may be typed. Read the field back (get_window_state) \
+         before typing again."
+    );
+    let structured = json!({
+        "code": crate::input::foreground::error_code(&error).unwrap_or("delivery_failed"),
+        "detail": format!("{error:#}"),
+        "effect": "unverifiable",
+        "dispatched": true,
+    });
+    ToolResult::error(text).with_structured(structured)
+}
+
+#[cfg(test)]
+#[test]
+fn a_text_that_stopped_halfway_never_counts_as_not_sent() {
+    let started = std::sync::atomic::AtomicBool::new(true);
+    for (error, sent) in [
+        ("typed 3 of 9 characters: the keyboard layout changed", true),
+        (
+            "foreground_timeout: the call ran out of time, so no further input was sent",
+            true,
+        ),
+        ("typed 0 of 9 characters: no spare keycode available", false),
+    ] {
+        let error = anyhow::anyhow!(error);
+        assert_eq!(no_key_was_sent(&started, &error), !sent, "{error}");
+        if sent {
+            let result = keys_failed_result(error);
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(result.structured_content.unwrap()["effect"], "unverifiable");
+        }
+    }
+}
+
+/// Firefox and its relatives map the Gecko library.
+fn is_gecko_process(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|maps| maps.contains("libxul.so"))
 }
 
 /// Qt5 maps its own GUI library; only then is the synthetic-FocusIn bridge
@@ -349,6 +800,7 @@ impl Tool for TypeTextTool {
                     "y":{"type":"number","description":"Pixel Y of the field (see x)."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid to type into the focused application. Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
+                    "keys_only":{"type":"boolean","description":"Send the text as real key events or not at all, never as an accessibility write, which some applications accept and drop. Needs delivery_mode \"foreground\". Characters the keyboard map lacks borrow unused keycodes, which go back when the call ends, also when it is cancelled or times out. Default false."},
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -404,6 +856,13 @@ impl Tool for TypeTextTool {
         // cua_driver_core::text_sanitize docs for rationale.
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
+        let keys_only = args.bool_or("keys_only", false);
+        if keys_only && !crate::input::delivery::DeliveryMode::from_args(&args).is_foreground() {
+            return ToolResult::error(
+                "type_text: keys_only needs delivery_mode \"foreground\". No input was sent.",
+            )
+            .with_structured(json!({ "code": "invalid_arguments", "effect": "none" }));
+        }
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
@@ -540,19 +999,8 @@ impl Tool for TypeTextTool {
             }
             // Native editables retain their verifiable, addressed AT-SPI route.
             if !is_chromium_embedder(pid) && !is_webkitgtk_embedder(pid) {
-                if let Some(element) = token.clone() {
-                    let text_ax = text.clone();
-                    let written = tokio::task::spawn_blocking(move || {
-                        crate::atspi::type_into_token(pid, &element, &text_ax)
-                    })
-                    .await;
-                    // Sent and failed: typing keys on top would type twice.
-                    if let Ok(Err(error)) = &written {
-                        if crate::atspi::input_may_have_landed(error) {
-                            return atspi_text_outcome_unknown(delivery, error);
-                        }
-                    }
-                    if matches!(written, Ok(Ok(()))) {
+                if let Some(element) = token.clone().filter(|_| !keys_only) {
+                    if let Ok(result) = write_to_token(pid, &element, &text, delivery).await {
                         position_named_session_keyboard_cursor(
                             &self.state,
                             &args,
@@ -563,11 +1011,7 @@ impl Tool for TypeTextTool {
                             true,
                         )
                         .await;
-                        return type_text_ax_result(
-                            pid,
-                            text.chars().count(),
-                            "via targeted AT-SPI",
-                        );
+                        return result;
                     }
                 }
             }
@@ -646,24 +1090,12 @@ impl Tool for TypeTextTool {
         // renderer-owned state.
         if let Some(element) = token.clone().filter(|_| {
             crate::wayland::is_inject_mode()
+                && !keys_only
                 && !is_chromium_embedder(pid)
                 && !is_webkitgtk_embedder(pid)
         }) {
-            let text_at = text.clone();
-            let target = element.clone();
-            let targeted = tokio::task::spawn_blocking(move || {
-                crate::atspi::type_into_token(pid, &target, &text_at)
-            })
-            .await;
-            // Sent and failed: injected keys on top would type twice.
-            if let Ok(Err(error)) = &targeted {
-                if crate::atspi::input_may_have_landed(error) {
-                    return atspi_text_outcome_unknown(delivery, error);
-                }
-            }
-            if let Ok(Ok(())) = targeted {
-                return type_text_ax_result_verified(pid, element, &text, "via targeted AT-SPI")
-                    .await;
+            if let Ok(result) = write_to_token(pid, &element, &text, delivery).await {
+                return result;
             }
         }
         // The private nested compositor can target the owning Wayland client
@@ -776,46 +1208,31 @@ impl Tool for TypeTextTool {
             }
         }
 
+        // The foreground is for what the focus-free write below cannot do:
+        // Firefox answers that write with success and keeps its old text. On
+        // Wayland real keys can need the user's consent, so there the native
+        // toolkits, which do take the write, keep it.
+        let keys_first = delivery.is_foreground()
+            && (keys_only || !crate::wayland::is_wayland() || is_gecko_process(pid));
+
         // AX addressing names one exact editable. Try this focus-free route
         // before native Wayland keyboard injection, which can only target the
         // compositor's globally focused surface.
-        if let Some(element) = token.clone() {
-            let text_at = text.clone();
-            let target = element.clone();
-            let targeted = tokio::task::spawn_blocking(move || {
-                crate::atspi::type_into_token(pid, &target, &text_at)
-            })
-            .await;
-            if let Ok(Err(error)) = &targeted {
-                // The observed object is gone: nothing was written to it.
-                if let Some(stale) = stale_observed_element("type_text", element.index, error) {
-                    return stale;
+        if let Some(element) = token.as_ref().filter(|_| !keys_first) {
+            match write_to_token(pid, element, &text, delivery).await {
+                Ok(result) => return result,
+                Err(error) => {
+                    // The observed object is gone: nothing was written to it.
+                    if let Some(stale) = stale_observed_element("type_text", element.index, &error)
+                    {
+                        return stale;
+                    }
+                    if !delivery.is_foreground() && crate::wayland::is_wayland() {
+                        return crate::input::delivery::background_unavailable_error(
+                            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                        );
+                    }
                 }
-            }
-            match targeted {
-                Ok(Ok(())) => {
-                    return type_text_ax_result_verified(
-                        pid,
-                        element,
-                        &text,
-                        "via targeted AT-SPI",
-                    )
-                    .await;
-                }
-                // Sent and failed: the text may be in the field. Report that
-                // instead of a refusal whose foreground retry, or a later key
-                // route, would type it twice.
-                Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                    return atspi_text_outcome_unknown(delivery, &error);
-                }
-                Ok(Err(_)) | Err(_)
-                    if !delivery.is_foreground() && crate::wayland::is_wayland() =>
-                {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                    );
-                }
-                _ => {}
             }
         }
 
@@ -830,6 +1247,8 @@ impl Tool for TypeTextTool {
             }
             let text_w = text.clone();
             let element = token.clone();
+            let keys_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = keys_started.clone();
             let result = spawn_blocking_bounded(
                 "type_text",
                 text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
@@ -839,29 +1258,37 @@ impl Tool for TypeTextTool {
                         xid,
                         crate::interaction::session_policy().typing,
                         || {
-                            if let Some(element) = &element {
-                                if !crate::atspi::focus_token(pid, element)? {
-                                    anyhow::bail!(
-                                        "AT-SPI Component.GrabFocus returned false for element {}",
-                                        element.index
-                                    );
-                                }
-                            }
-                            wayland_focused_paced(&text_w, pacing)
+                            type_keys_into(pid, element.as_ref(), &text_w, &started, || {
+                                wayland_focused_paced(&text_w, pacing)
+                            })
                         },
                     )
                 },
             )
             .await;
+            if let (Some(element), Ok(Err(error))) = (&token, &result) {
+                if keys_first && !keys_only && no_key_was_sent(&keys_started, error) {
+                    if let Ok(written) = write_to_token(pid, element, &text, delivery).await {
+                        return written;
+                    }
+                }
+            }
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) (via Wayland virtual-keyboard)."
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
+                Ok(Ok(seen)) => {
+                    let sent = ToolResult::text(format!(
+                        "Typed {text_len} character(s) (via Wayland virtual-keyboard)."
+                    ))
+                    .with_structured(type_text_structured(
+                        "key_events",
+                        text_len,
+                        false,
+                    ));
+                    match &token {
+                        Some(token) => seen.judge(token, &text, sent, false),
+                        None => sent,
+                    }
+                }
+                Ok(Err(e)) if !no_key_was_sent(&keys_started, &e) => keys_failed_result(e),
                 Ok(Err(e)) => resolved_elem_idx
                     .and_then(|idx| stale_observed_element("type_text", idx, &e))
                     .unwrap_or_else(|| ToolResult::error(e.to_string())),
@@ -937,6 +1364,8 @@ impl Tool for TypeTextTool {
         if delivery.is_foreground() {
             let text_f = text.clone();
             let element = token.clone();
+            let keys_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = keys_started.clone();
             let result = spawn_blocking_bounded(
                 "foreground type_text",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
@@ -946,25 +1375,28 @@ impl Tool for TypeTextTool {
                         crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().typing,
                         || {
-                            if let Some(element) = &element {
-                                if !crate::atspi::focus_token(pid, element)? {
-                                    anyhow::bail!(
-                                        "AT-SPI Component.GrabFocus returned false for element {}",
-                                        element.index
-                                    );
-                                }
-                            }
-                            crate::input::send_type_text_xtest_paced(&text_f, pacing)
+                            type_keys_into(pid, element.as_ref(), &text_f, &started, || {
+                                crate::input::send_type_text_xtest_paced(&text_f, pacing)
+                            })
                         },
                     )
                 },
             )
             .await;
+            // The window or the element did not take the focus: the element
+            // can still take the text through accessibility.
+            if let (Some(element), Ok(Err(error))) = (&token, &result) {
+                if !keys_only && no_key_was_sent(&keys_started, error) {
+                    if let Ok(written) = write_to_token(pid, element, &text, delivery).await {
+                        return written;
+                    }
+                }
+            }
             return match result {
-                Ok(Ok(((), report))) => {
+                Ok(Ok((seen, report))) => {
                     let mut extra = serde_json::Map::new();
                     extra.insert("characters".into(), json!(text_len));
-                    ToolResult::text(format!(
+                    let sent = ToolResult::text(format!(
                         "Typed {text_len} character(s) as real key events \
                          (delivery_mode=foreground, focus_after={}); not verified — \
                          confirm with a screenshot.{}",
@@ -975,7 +1407,15 @@ impl Tool for TypeTextTool {
                         "key_events_fg",
                         report,
                         extra,
-                    ))
+                    ));
+                    match &token {
+                        Some(token) => seen.judge(token, &text, sent, is_chromium_embedder(pid)),
+                        None => sent,
+                    }
+                }
+                Ok(Err(e)) if !no_key_was_sent(&keys_started, &e) => keys_failed_result(e),
+                Ok(Err(e)) if format!("{e:#}").contains(NO_SPARE_KEYCODE) => {
+                    no_spare_keycode_result(&e)
                 }
                 Ok(Err(e)) => input_error_result(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),

@@ -508,6 +508,143 @@ fn editable_text_value(
     Some(text_content.to_owned())
 }
 
+/// Whether a control of this role (in lower case) is on or off.
+fn holds_on_state(role: &str) -> bool {
+    role.contains("check") || matches!(role, "toggle button" | "switch")
+}
+
+/// Whether such a control is on. `None` while it is neither, like a partly
+/// ticked box, and without any state to go by. Off is a missing state, since
+/// GTK marks neither a toggle nor (GTK 3) a check box as `Checkable`. GTK 4
+/// and web pages call a toggle that is on `Pressed`.
+fn on_state(role: &str, state: &StateSet) -> Option<bool> {
+    if !holds_on_state(role) || state.is_empty() || state.contains(State::Indeterminate) {
+        return None;
+    }
+    let pressed = role == "toggle button" && state.contains(State::Pressed);
+    Some(pressed || state.contains(State::Checked))
+}
+
+#[cfg(test)]
+#[test]
+fn a_toggle_tells_whether_it_is_on() {
+    let set = |states: &[State]| {
+        let mut set = StateSet::empty();
+        states.iter().for_each(|state| set.insert(*state));
+        set
+    };
+    for role in ["check box", "toggle button", "switch", "check menu item"] {
+        assert_eq!(on_state(role, &set(&[State::Checked])), Some(true));
+        assert_eq!(on_state(role, &set(&[State::Enabled])), Some(false));
+        let mixed = set(&[State::Checked, State::Indeterminate]);
+        assert_eq!(on_state(role, &mixed), None);
+        assert_eq!(on_state(role, &set(&[])), None);
+    }
+    assert_eq!(
+        on_state("toggle button", &set(&[State::Pressed])),
+        Some(true)
+    );
+    assert_eq!(on_state("push button", &set(&[State::Checked])), None);
+}
+
+fn is_spin_button(role: &str) -> bool {
+    role.eq_ignore_ascii_case("spin button")
+}
+
+/// The `valuetext` object attribute: what the control says its value is.
+/// `Some("")` when it says that it has none.
+///
+/// Firefox answers the first request for attributes in a new page with none
+/// at all and only then starts to collect them. So a control whose `text`
+/// could be a hint is asked again, as long as `asks_left` lasts.
+async fn value_text_of(
+    acc: &AccessibleProxy<'_>,
+    number: Option<&str>,
+    text: &str,
+    asks_left: &mut usize,
+) -> Option<String> {
+    loop {
+        let value_text = match call(acc.get_attributes()).await {
+            Some(Ok(mut attributes)) => attributes.remove("valuetext"),
+            _ => None,
+        };
+        if value_text.is_some() || *asks_left == 0 || !may_be_a_hint(number, text) {
+            return value_text;
+        }
+        *asks_left -= 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// How often one read asks again for missing `valuetext` attributes in all.
+const VALUE_TEXT_ASKS: usize = 6;
+
+/// Whether a spin button's text may be a hint like "mm" and not its value.
+fn may_be_a_hint(number: Option<&str>, text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.chars().any(char::is_numeric)
+        && number.map_or(true, |number| number.parse() == Ok(0.0))
+}
+
+#[cfg(test)]
+#[test]
+fn only_words_beside_a_zero_may_be_a_hint() {
+    assert!(may_be_a_hint(Some("0.0"), "mm") && may_be_a_hint(None, "--"));
+    assert!(!may_be_a_hint(Some("0.0"), "05") && !may_be_a_hint(Some("0.0"), ""));
+    assert!(!may_be_a_hint(Some("3.0"), "March"));
+}
+
+/// The value of a spin button in a web page. Firefox makes one of every part
+/// of a date or time field: their Value interface always answers 0, what they
+/// show is their text ("05", or the hint "mm" while empty), and `valuetext`
+/// is empty only while the part is. A number that agrees with those is kept
+/// as it is.
+fn web_spin_value(
+    number: Option<String>,
+    value_text: Option<String>,
+    text: &str,
+) -> Option<String> {
+    let shown = match value_text {
+        Some(value_text) if value_text.trim().is_empty() => return None,
+        Some(value_text) => value_text,
+        None if text.trim().is_empty() => return number,
+        None => text.to_owned(),
+    };
+    match number {
+        Some(number) if crate::tools::values_agree(&shown, &number) => Some(number),
+        _ => Some(shown),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_date_part_reads_as_what_it_shows() {
+    let zero = || Some("0.0".to_owned());
+    let value_text = |text: &str| Some(text.to_owned());
+    // Filled, and empty with only its hint on screen.
+    assert_eq!(
+        web_spin_value(zero(), value_text("05"), "05").as_deref(),
+        Some("05")
+    );
+    assert_eq!(web_spin_value(zero(), value_text(""), "mm"), None);
+    assert_eq!(
+        web_spin_value(None, value_text("05"), "05").as_deref(),
+        Some("05")
+    );
+    // No attribute: the text says it.
+    assert_eq!(
+        web_spin_value(zero(), None, "2026").as_deref(),
+        Some("2026")
+    );
+    // An ordinary number field keeps its number.
+    let five = || Some("5.0".to_owned());
+    assert_eq!(
+        web_spin_value(five(), value_text("5"), "5").as_deref(),
+        Some("5.0")
+    );
+    assert_eq!(web_spin_value(five(), None, "").as_deref(), Some("5.0"));
+}
+
 #[cfg(test)]
 mod editable_text_value_tests {
     use super::editable_text_value;
@@ -1796,6 +1933,7 @@ async fn collect_visited_bounded_opts<'a>(
         }
     }
     let mut stack: Vec<(RawObjectRef, usize, bool, usize)> = ordered.into_iter().rev().collect();
+    let mut value_text_asks = VALUE_TEXT_ASKS;
     // Direct children of a `menu bar`: a top-level menu whose popup is not
     // open keeps its child count but is not descended into.
     let mut menubar_children: std::collections::HashSet<(String, String)> =
@@ -1985,14 +2123,10 @@ async fn collect_visited_bounded_opts<'a>(
         // document's own URI names the rendered page, so read it there alone.
         let has_document = ifaces.contains(Interface::Document)
             && matches!(role_lower.as_str(), "document web" | "document frame");
-        let checked = if role_lower.contains("check") {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Checked))
-        } else {
-            None
-        };
+        let checked = state_r
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .and_then(|state| on_state(&role_lower, state));
         let enabled = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -2010,7 +2144,7 @@ async fn collect_visited_bounded_opts<'a>(
             .and_then(|state| state.as_ref().ok())
             .is_some_and(|state| state.contains(State::Expanded));
         let under_menubar = menubar_children.remove(&(oref.name.clone(), oref.path.clone()));
-        let selected = if role_lower.contains("check") {
+        let selected = if holds_on_state(&role_lower) {
             checked
         } else if role_lower.contains("radio")
             || role_lower.contains("list item")
@@ -2030,6 +2164,7 @@ async fn collect_visited_bounded_opts<'a>(
         // and drop the borrow before `acc` moves into `visited`.
         let mut actions: Vec<String> = Vec::new();
         let mut value: Option<String> = None;
+        let mut value_text: Option<String> = None;
         let mut document_uri: Option<String> = None;
         let mut text_content = String::new();
         if has_action || has_value || has_text || has_document {
@@ -2076,6 +2211,11 @@ async fn collect_visited_bounded_opts<'a>(
                         }
                     }
                 }
+                if has_value && in_web_doc && is_spin_button(&role_lower) {
+                    value_text =
+                        value_text_of(&acc, value.as_deref(), &text_content, &mut value_text_asks)
+                            .await;
+                }
                 if has_document {
                     if let Some(Ok(document)) = call(proxies.document()).await {
                         // Chromium maps AXTreeData.url to the standard ATK /
@@ -2097,6 +2237,9 @@ async fn collect_visited_bounded_opts<'a>(
         // A password field's content is never surfaced.
         let editable_text = has_editable && !role_lower.contains("password");
         value = editable_text_value(editable_text, has_value, value, &text_content);
+        if has_value && in_web_doc && is_spin_button(&role_lower) {
+            value = web_spin_value(value, value_text, &text_content);
+        }
 
         // Surface Text content as the display name when the widget has no
         // name — for text widgets. A value control (GtkSpinButton implements
@@ -5111,6 +5254,29 @@ pub fn element_enabled_ref(object_ref: &ObjectRef) -> Result<Option<bool>> {
     )
 }
 
+/// Ask `component` for the focus, then go by the element's own Focused state
+/// and not by the answer: some toolkits accept without moving the focus, and
+/// GTK 4 answers "not supported" for a text view that has it. `Ok(false)`, or
+/// the request's own error, when the state does not show in time.
+async fn grab_and_confirm_focus(
+    acc: &AccessibleProxy<'_>,
+    component: &atspi::proxy::component::ComponentProxy<'_>,
+) -> Result<bool> {
+    let refused = match call(component.grab_focus()).await {
+        Some(Ok(_)) => None,
+        Some(Err(e)) => Some(anyhow!("Component.GrabFocus failed: {e}")),
+        None => Some(anyhow!("Component.GrabFocus timed out")),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
+            Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    refused.map_or(Ok(false), Err)
+}
+
 /// [`focus_element`] on a snapshot-cached element identity.
 pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
     bounded_for(
@@ -5126,25 +5292,154 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
                 .component()
                 .await
                 .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => return Err(anyhow!("Component.GrabFocus failed: {e}")),
-                None => return Err(anyhow!("Component.GrabFocus timed out")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-            let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
-                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
-            Ok(false)
+            grab_and_confirm_focus(&acc, &component).await
         },
         || Err(anyhow!("focus_element (cached element) timed out")),
     )
+}
+
+/// Where a cached element's text caret stands, what is selected, and whether
+/// the element holds its window's focus. `None` without a `Text` interface.
+struct TextCaret {
+    offset: i32,
+    length: i32,
+    selection: Option<(i32, i32)>,
+    focused: bool,
+}
+
+impl TextCaret {
+    /// The selection that keys are meant to replace. A toolkit selects all
+    /// of the text by itself when it focuses a field, so all of it counts
+    /// only when the driver selected it, and any other part while the element
+    /// has the focus.
+    fn chosen(&self, made_by_driver: bool) -> Option<(i32, i32)> {
+        self.selection.filter(|(start, end)| {
+            made_by_driver || self.focused && (*start > 0 || *end < self.length)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn all_of_the_text_is_typed_over_only_after_the_driver_selected_it() {
+    let caret = |selection, focused| TextCaret {
+        offset: 6,
+        length: 6,
+        selection,
+        focused,
+    };
+    assert_eq!(caret(Some((0, 6)), true).chosen(false), None);
+    assert_eq!(caret(Some((0, 6)), true).chosen(true), Some((0, 6)));
+    assert_eq!(caret(Some((1, 4)), true).chosen(false), Some((1, 4)));
+    assert_eq!(caret(Some((1, 4)), false).chosen(false), None);
+    assert_eq!(caret(None, true).chosen(true), None);
+}
+
+async fn text_caret(acc: &AccessibleProxy<'_>) -> Option<TextCaret> {
+    let focused = matches!(call(acc.get_state()).await, Some(Ok(s)) if s.contains(State::Focused));
+    let proxies = call(acc.proxies()).await?.ok()?;
+    let text = call(proxies.text()).await?.ok()?;
+    let offset = call(text.caret_offset()).await?.ok()?;
+    let length = call(text.character_count()).await?.ok()?;
+    let selection = selection_of(&text).await;
+    Some(TextCaret {
+        offset,
+        length,
+        selection,
+        focused,
+    })
+}
+
+async fn selection_of(text: &atspi::proxy::text::TextProxy<'_>) -> Option<(i32, i32)> {
+    let count = call(text.get_n_selections()).await?.ok()?;
+    for selection in 0..count {
+        if let Some(Ok((start, end))) = call(text.get_selection(selection)).await {
+            if start != end {
+                return Some((start.min(end), start.max(end)));
+            }
+        }
+    }
+    None
+}
+
+/// What keys typed into a focused element do to the text selected before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selected {
+    /// There was none.
+    Nothing,
+    /// The keys replace it.
+    Replaced,
+    /// It was dropped, and the keys insert at the caret.
+    Dropped,
+}
+
+/// Focus a cached element for real keys, which insert at the caret, as an
+/// accessibility write does, or replace what was selected on purpose; see
+/// [`TextCaret::chosen`]. `None` when the element did not take the focus or
+/// the selection is not the wanted one, so no key may follow.
+pub fn focus_for_keys_ref(
+    object_ref: &ObjectRef,
+    made_by_driver: bool,
+) -> Result<Option<Selected>> {
+    let before = bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, _) = live_accessible(conn, object_ref).await?;
+            Ok(text_caret(&acc).await)
+        },
+        || Err(anyhow!("text caret (cached element) timed out")),
+    )?;
+    if !before.as_ref().is_some_and(|before| before.focused) && !focus_element_ref(object_ref)? {
+        return Ok(None);
+    }
+    let Some(before) = before else {
+        return Ok(Some(Selected::Nothing));
+    };
+    let wanted = before.chosen(made_by_driver);
+    let selected = match (before.selection, wanted) {
+        (None, _) => Selected::Nothing,
+        (Some(_), None) => Selected::Dropped,
+        (Some(_), Some(_)) => Selected::Replaced,
+    };
+    let ready = bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let Some(Ok(proxies)) = call(acc.proxies()).await else {
+                return Ok(false);
+            };
+            let Some(Ok(text)) = call(proxies.text()).await else {
+                return Ok(false);
+            };
+            let now = selection_of(&text).await;
+            if now == wanted {
+                return Ok(true);
+            }
+            match (wanted, now) {
+                (None, _) => {
+                    let _ = call(text.set_caret_offset(before.offset.max(0))).await;
+                }
+                (Some((start, end)), Some(_)) => {
+                    let _ = call(text.set_selection(0, start, end)).await;
+                }
+                (Some((start, end)), None) => {
+                    let _ = call(text.add_selection(start, end)).await;
+                }
+            }
+            // A browser passes the change to its page first.
+            for _ in 0..8 {
+                if selection_of(&text).await == wanted {
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Ok(false)
+        },
+        || Err(anyhow!("setting the selection (cached element) timed out")),
+    )?;
+    Ok(ready.then_some(selected))
 }
 
 /// [`type_into_editable_at`] on a snapshot-cached element identity.
@@ -6386,33 +6681,9 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
                 .component()
                 .await
                 .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => {
-                    return Err(anyhow!("Component.GrabFocus failed for element {idx}: {e}"))
-                }
-                None => return Err(anyhow!("Component.GrabFocus timed out for element {idx}")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-
-            let settle_deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    target.acc.get_state(),
-                )
+            grab_and_confirm_focus(&target.acc, &component)
                 .await
-                {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
-                    _ => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                }
-            }
-            Ok(false)
+                .map_err(|error| anyhow!("element {idx}: {error}"))
         },
         || Err(anyhow!("focus_element timed out for pid {pid}")),
     )
@@ -7175,15 +7446,61 @@ async fn selected_child_name(
     call(acc.name()).await?.ok()
 }
 
-/// Current value of a cached element for read-back after a write: the
-/// `Value` interface's number, else the `Text` content. `None` when the
-/// element exposes neither (or does not answer in time).
-pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
+/// What an element holds, read before and after a write to tell whether the
+/// write arrived.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    /// The `Value` interface's number. A spin button may keep the old one
+    /// until its text is committed.
+    pub number: Option<String>,
+    /// The start of the `Text` content, and the length of all of it.
+    pub text: Option<(String, i32)>,
+    /// The `valuetext` attribute of a spin button.
+    pub value_text: Option<String>,
+    /// The selected option of an element without the other two.
+    pub selected: Option<String>,
+}
+
+impl Contents {
+    /// One string for the caller. `web_spin` for a spin button in a web page.
+    pub fn shown(self, web_spin: bool) -> Option<String> {
+        let text = self.text.map(|(text, _)| text);
+        if web_spin && (self.number.is_some() || self.value_text.is_some()) {
+            return web_spin_value(self.number, self.value_text, text.as_deref().unwrap_or(""));
+        }
+        self.number.or(text).or(self.selected)
+    }
+
+    /// Whether `value` is what the element holds, by any of its answers.
+    pub fn agrees(&self, value: &str) -> bool {
+        self.agreeing(value).is_some()
+    }
+
+    /// The answer of the element that agrees with `value`.
+    pub fn agreeing(&self, value: &str) -> Option<&str> {
+        [
+            self.number.as_deref(),
+            self.text.as_ref().map(|(text, _)| text.as_str()),
+            self.value_text.as_deref(),
+            self.selected.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|held| crate::tools::values_agree(value, held))
+    }
+
+    fn is_readable(&self) -> bool {
+        self.number.is_some() || self.text.is_some() || self.selected.is_some()
+    }
+}
+
+/// [`Contents`] of a cached element.
+pub fn read_contents_ref(object_ref: &ObjectRef) -> Result<Option<Contents>> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Ok(None),
@@ -7192,10 +7509,11 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                 Some(Ok(proxies)) => proxies,
                 _ => return Ok(None),
             };
+            let mut contents = Contents::default();
             if ifaces.contains(Interface::Value) {
                 if let Some(Ok(vp)) = call(proxies.value()).await {
                     if let Some(Ok(v)) = call(vp.current_value()).await {
-                        return Ok(Some(format_value(v)));
+                        contents.number = Some(format_value(v));
                     }
                 }
             }
@@ -7206,14 +7524,19 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                         .and_then(|r| r.ok())
                         .unwrap_or(0);
                     if let Some(Ok(t)) = call(tp.get_text(0, count.min(4096))).await {
-                        return Ok(Some(t));
+                        contents.text = Some((t, count));
                     }
                 }
             }
-            if ifaces.contains(Interface::Selection) {
-                return Ok(selected_child_name(conn, &proxies).await);
+            if ifaces.contains(Interface::Value) && is_spin_button(&role) {
+                let text = contents.text.as_ref().map_or("", |(text, _)| text.as_str());
+                let (number, mut asks) = (contents.number.as_deref(), VALUE_TEXT_ASKS);
+                contents.value_text = value_text_of(&acc, number, text, &mut asks).await;
             }
-            Ok(None)
+            if !contents.is_readable() && ifaces.contains(Interface::Selection) {
+                contents.selected = selected_child_name(conn, &proxies).await;
+            }
+            Ok(contents.is_readable().then_some(contents))
         },
         || Err(anyhow!("read_value (cached element) timed out")),
     )

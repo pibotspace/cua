@@ -9,7 +9,7 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::atspi::native::{OptionPick, OptionPickSent};
+use crate::atspi::native::{Contents, OptionPick, OptionPickSent};
 
 use super::impl_::{
     attach_focus_guard, background_virtual_key, background_virtual_text, foreground_budget,
@@ -97,21 +97,44 @@ impl Tool for SetValueTool {
             true,
         )
         .await;
+        let is_combo = token.observed.role.eq_ignore_ascii_case("combo box");
+        let wayland = crate::wayland::is_wayland();
+        let background_route = !delivery.is_foreground()
+            && !wayland
+            && crate::input::real_pointer_input_available()
+            && crate::input::real_keyboard_input_available();
+        let foreground_route = delivery.is_foreground() && !wayland;
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
         let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::set_value_token(pid, &target, &value_for_task)
+            let before = crate::atspi::read_contents_token(&target);
+            crate::atspi::set_value_token(pid, &target, &value_for_task)?;
+            let after =
+                crate::atspi::contents_after_write(&target, before.as_ref(), &value_for_task);
+            Ok((before, after))
         })
         .await;
         let ax_error = match ax {
-            Ok(Ok(())) => {
-                let target = token.clone();
-                let readback =
-                    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
-                        .await
-                        .ok()
-                        .flatten();
-                return set_value_result(idx, &value, "ax", readback, None);
+            Ok(Ok((before, after))) => {
+                let dropped = write_was_dropped(&token, &value, before.as_ref(), after.as_ref());
+                // Typing replaces the whole field, so a write that still
+                // arrives late does no harm.
+                if dropped
+                    && after.as_ref().is_some_and(is_typed_field)
+                    && (background_route || foreground_route)
+                {
+                    anyhow::anyhow!(
+                        "the element accepted the accessibility write and kept its old value"
+                    )
+                } else {
+                    // The answer that agrees, if one does: a spin button has several.
+                    let readback = after.filter(|_| !token.is_password()).and_then(|after| {
+                        let agreeing = after.agreeing(&value).map(str::to_owned);
+                        agreeing.or_else(|| token.shown(after))
+                    });
+                    let result = set_value_result(idx, &value, "ax", readback, None);
+                    return if dropped { as_failed(result) } else { result };
+                }
             }
             Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
             Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
@@ -132,13 +155,6 @@ impl Tool for SetValueTool {
         //    act while it is open), then the popup is closed. Anything else is
         //    typed like a user would: click the field (real pointer), select
         //    all, type, commit with Tab.
-        let is_combo = token.observed.role.eq_ignore_ascii_case("combo box");
-        let wayland = crate::wayland::is_wayland();
-        let background_route = !delivery.is_foreground()
-            && !wayland
-            && crate::input::real_pointer_input_available()
-            && crate::input::real_keyboard_input_available();
-        let foreground_route = delivery.is_foreground() && !wayland;
         if !background_route && !foreground_route {
             let detail = format!(
                 "{ax_error}; the keyboard fallback needs {}",
@@ -258,6 +274,44 @@ impl Tool for SetValueTool {
             Err(error) => ToolResult::error(format!("Task error: {error}")),
         }
     }
+}
+
+/// Whether the element still holds exactly its old contents, and not `value`,
+/// after a write it accepted. Lists are left out: what they answer is not
+/// always the option picked.
+fn write_was_dropped(
+    token: &crate::atspi::TokenElement,
+    value: &str,
+    before: Option<&Contents>,
+    after: Option<&Contents>,
+) -> bool {
+    let role = token.observed.role.to_ascii_lowercase();
+    !matches!(role.as_str(), "combo box" | "list" | "list box")
+        && !token.is_password()
+        && before == after
+        && after.is_some_and(|after| {
+            !after.agrees(value)
+                && !after
+                    .text
+                    .as_ref()
+                    .is_some_and(|(held, _)| path_normalised_to_basename(value, held))
+        })
+}
+
+/// Whether the element is a field one types into, not a slider that keeps
+/// its number because the wanted one is out of range.
+fn is_typed_field(contents: &Contents) -> bool {
+    contents.text.is_some() && (contents.number.is_none() || contents.value_text.is_some())
+}
+
+/// An unchanged element is a failed `set_value`, but no proof that nothing
+/// was sent.
+fn as_failed(mut result: ToolResult) -> ToolResult {
+    result.is_error = Some(true);
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured["code"] = json!("delivery_failed");
+    }
+    result
 }
 
 /// `set_value` named an option the combo box or list does not have.
@@ -526,6 +580,62 @@ mod set_value_tests {
         let s = ok.structured_content.unwrap();
         assert_eq!(s["verified"], true);
         assert_eq!(s["effect"], "confirmed");
+    }
+
+    #[test]
+    fn a_write_counts_as_dropped_only_when_the_old_value_stays() {
+        use crate::atspi::{snapshot::CachedElement, AtspiIdentity, TokenElement, WindowProof};
+        let token = |role: &str| {
+            let observed = CachedElement {
+                key: 1,
+                identity: AtspiIdentity {
+                    bus_name: ":1.7".into(),
+                    path: "/field".into(),
+                    frame_bus_name: ":1.7".into(),
+                    frame_path: "/window".into(),
+                },
+                object_ref: None,
+                role: role.into(),
+                disabled: false,
+                in_web_content: true,
+                bounds: None,
+            };
+            TokenElement::new(3, observed, WindowProof::NotRequired)
+        };
+        let text = |text: &str| Contents {
+            text: Some((text.into(), text.len() as i32)),
+            ..Default::default()
+        };
+        let dropped = |role: &str, value: &str, before: &Contents, after: &Contents| {
+            write_was_dropped(&token(role), value, Some(before), Some(after))
+        };
+        assert!(dropped("entry", "new", &text("old"), &text("old")));
+        assert!(!dropped("entry", "new", &text("old"), &text("new")));
+        assert!(!dropped("entry", "new", &text("old"), &text("NEW")));
+        assert!(!dropped("entry", "old", &text("old"), &text("old")));
+        assert!(!dropped("combo box", "new", &text("old"), &text("old")));
+        assert!(!write_was_dropped(&token("entry"), "new", None, None));
+
+        // An empty Firefox date part: a field to type into. A slider is not.
+        let part = Contents {
+            number: Some("0.0".into()),
+            value_text: Some(String::new()),
+            ..text("mm")
+        };
+        assert!(dropped("spin button", "05", &part, &part));
+        assert!(is_typed_field(&part));
+        let slider = Contents {
+            number: Some("10.0".into()),
+            ..Default::default()
+        };
+        assert!(dropped("slider", "50", &slider, &slider));
+        assert!(!is_typed_field(&slider));
+
+        let failed = as_failed(set_value_result(3, "50", "ax", Some("10.0".into()), None));
+        assert_eq!(failed.is_error, Some(true));
+        let s = failed.structured_content.unwrap();
+        assert_eq!(s["code"], "delivery_failed");
+        assert_eq!(s["effect"], "suspected_noop");
     }
 
     #[test]

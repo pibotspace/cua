@@ -736,6 +736,18 @@ impl TokenElement {
         }
     }
 
+    /// What `contents` shows to the caller.
+    pub fn shown(&self, contents: native::Contents) -> Option<String> {
+        let web_spin =
+            self.observed.in_web_content && self.observed.role.eq_ignore_ascii_case("spin button");
+        contents.shown(web_spin)
+    }
+
+    /// Whether the element holds a secret that no result may quote.
+    pub fn is_password(&self) -> bool {
+        self.observed.role.to_ascii_lowercase().contains("password")
+    }
+
     /// The D-Bus object every token action addresses first.
     pub fn object(&self) -> Result<&native::ObjectRef> {
         self.observed.object_ref.as_ref().ok_or_else(|| {
@@ -771,6 +783,98 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
     token.act(native::focus_element_ref, |idx| {
         native::focus_element(pid, idx)
     })
+}
+
+/// The addressed element does not show the keyboard focus, so nothing was sent.
+#[derive(Debug)]
+pub struct FocusUnconfirmed {
+    index: usize,
+    detail: Option<String>,
+}
+
+impl FocusUnconfirmed {
+    pub const CODE: &'static str = "target_focus_unconfirmed";
+
+    pub fn new(index: usize, detail: Option<String>) -> Self {
+        Self { index, detail }
+    }
+}
+
+impl std::fmt::Display for FocusUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "element {} does not show the keyboard focus, so nothing was sent",
+            self.index
+        )?;
+        self.detail
+            .as_ref()
+            .map_or(Ok(()), |detail| write!(f, " ({detail})"))
+    }
+}
+
+impl std::error::Error for FocusUnconfirmed {}
+
+/// Turn what a focus request came to into leave to send keys.
+fn require_focus(index: usize, focused: Result<bool>) -> Result<()> {
+    let detail = match focused {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(error) if error.is::<native::CachedElementGone>() => return Err(error),
+        Err(error) => Some(format!("{error:#}")),
+    };
+    Err(FocusUnconfirmed::new(index, detail).into())
+}
+
+#[cfg(test)]
+#[test]
+fn keys_need_an_element_that_shows_the_focus() {
+    assert!(require_focus(4, Ok(true)).is_ok());
+    for (focused, detail) in [
+        (Ok(false), None),
+        (Err(anyhow::anyhow!("not supported")), Some("not supported")),
+    ] {
+        let error = require_focus(4, focused).unwrap_err();
+        let unconfirmed = error.downcast_ref::<FocusUnconfirmed>().unwrap();
+        assert_eq!(unconfirmed.detail.as_deref(), detail);
+        assert!(error.to_string().contains("nothing was sent"));
+    }
+    assert!(is_window_role("Frame") && is_window_role("window"));
+    assert!(!is_window_role("text box") && !is_window_role("internal frame"));
+    // A page may hold these too, so they have to show the focus.
+    assert!(!is_window_role("dialog") && !is_window_role("alert"));
+}
+
+/// Whether the element is surely a window of its own. Dialogs and alerts are
+/// left out: a web page has them inside its window.
+fn is_window_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("frame") || role.eq_ignore_ascii_case("window")
+}
+
+/// Inside a foreground transaction, which has brought the token's window to
+/// the front: give the token's element the focus for a key or shortcut. A
+/// window has it then; anything else must show it.
+pub fn focus_token_in_front(pid: u32, token: &TokenElement) -> Result<()> {
+    if is_window_role(&token.observed.role) {
+        return Ok(());
+    }
+    require_focus(token.index, focus_token(pid, token))
+}
+
+/// [`focus_token`] for real keys that insert at the caret; see
+/// [`native::focus_for_keys_ref`].
+pub fn focus_token_for_keys(
+    pid: u32,
+    token: &TokenElement,
+    selection_made_by_driver: bool,
+) -> Result<native::Selected> {
+    let ready = token.act(
+        |object| native::focus_for_keys_ref(object, selection_made_by_driver),
+        |idx| Ok(native::focus_element(pid, idx)?.then_some(native::Selected::Nothing)),
+    );
+    let selected = ready.as_ref().ok().copied().flatten();
+    require_focus(token.index, ready.map(|ready| ready.is_some()))?;
+    Ok(selected.unwrap_or(native::Selected::Nothing))
 }
 
 /// Type into the token's editable.
@@ -815,7 +919,93 @@ pub fn options_showing_token(token: &TokenElement) -> bool {
 /// write). `None` when its object is gone or exposes neither `Value` nor
 /// `Text`.
 pub fn read_value_token(token: &TokenElement) -> Option<String> {
-    native::read_value_ref(token.object().ok()?).ok().flatten()
+    token.shown(read_contents_token(token)?)
+}
+
+/// Everything the token's element says it holds.
+pub fn read_contents_token(token: &TokenElement) -> Option<native::Contents> {
+    native::read_contents_ref(token.object().ok()?)
+        .ok()
+        .flatten()
+}
+
+/// How long a write may take to show in the element. A browser passes it to
+/// its page first and publishes the new text afterwards.
+const WRITE_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// How long changed contents must stay as they are to count as final: keys
+/// arrive one by one, and a read can fall between two of them.
+const WRITE_QUIET: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The token element's contents after `text` was written: at once when they
+/// changed and hold it, else once a change stayed for [`WRITE_QUIET`], and
+/// after [`WRITE_SETTLE`] in any case.
+pub fn contents_after_write(
+    token: &TokenElement,
+    before: Option<&native::Contents>,
+    text: &str,
+) -> Option<native::Contents> {
+    let arrived = |now: &native::Contents| {
+        now.agrees(text)
+            || now
+                .text
+                .as_ref()
+                .is_some_and(|(held, _)| held.contains(text))
+    };
+    settled_contents(before, WRITE_SETTLE, arrived, || read_contents_token(token))
+}
+
+fn settled_contents(
+    before: Option<&native::Contents>,
+    limit: std::time::Duration,
+    arrived: impl Fn(&native::Contents) -> bool,
+    mut read: impl FnMut() -> Option<native::Contents>,
+) -> Option<native::Contents> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut last = None;
+    let mut last_change = std::time::Instant::now();
+    loop {
+        let now = read();
+        if now != last {
+            last_change = std::time::Instant::now();
+        }
+        let changed = now.as_ref() != before;
+        if before.is_none()
+            || std::time::Instant::now() >= deadline
+            || changed
+                && (now.as_ref().is_some_and(&arrived) || last_change.elapsed() >= WRITE_QUIET)
+        {
+            return now;
+        }
+        last = now;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_write_that_shows_late_is_waited_for_and_one_that_never_does_is_not_forever() {
+    let holds = |text: &str| {
+        Some(native::Contents {
+            text: Some((text.to_owned(), text.len() as i32)),
+            ..Default::default()
+        })
+    };
+    let before = holds("old");
+    let mut reads = 0;
+    let arrived = |now: &native::Contents| now.agrees("old new");
+    let late = settled_contents(before.as_ref(), WRITE_SETTLE, arrived, || {
+        reads += 1;
+        // Half of it shows first.
+        holds(["old", "old", "old n", "old new"][reads.min(4) - 1])
+    });
+    assert_eq!((late, reads), (holds("old new"), 4));
+    let zero = std::time::Duration::ZERO;
+    let never = settled_contents(before.as_ref(), zero, arrived, || holds("old"));
+    assert_eq!(never, before);
+    let long = std::time::Duration::from_secs(60);
+    let other = settled_contents(before.as_ref(), long, arrived, || holds("OLD NEW"));
+    assert_eq!(other, holds("OLD NEW"));
 }
 
 /// Screen bounds of the token's element: the frame its snapshot recorded, or

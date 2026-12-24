@@ -38,6 +38,8 @@ mod hotkey;
 #[cfg(target_os = "linux")]
 mod impl_;
 #[cfg(target_os = "linux")]
+pub(crate) use impl_::values_agree;
+#[cfg(target_os = "linux")]
 mod invoke_menu;
 #[cfg(target_os = "linux")]
 mod kill_app;
@@ -47,6 +49,8 @@ mod launch_app;
 mod list_apps;
 #[cfg(target_os = "linux")]
 mod list_windows;
+#[cfg(target_os = "linux")]
+mod made_selection;
 #[cfg(target_os = "linux")]
 mod mouse_button_down;
 #[cfg(target_os = "linux")]
