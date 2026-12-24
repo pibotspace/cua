@@ -1490,6 +1490,9 @@ pub(crate) fn with_cleanup_warning(mut result: ToolResult, warning: Option<Strin
 /// foreground `code` (`foreground_unavailable` / `foreground_timeout`) when the
 /// message carries one so the caller can branch instead of parsing prose.
 pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
+    if e.is::<crate::input::KeysInDoubt>() {
+        return keys_in_doubt_result(&e);
+    }
     let text = e.to_string();
     if crate::input::is_uinput_unavailable(&e) {
         // The focus-free real-input route exists but this process cannot open
@@ -1538,6 +1541,45 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
             },
         })),
         None => linux_input_error(e),
+    }
+}
+
+/// Keys that went out and may be only partly in: never "nothing was sent",
+/// and no other way of delivery is suggested, because that could enter them
+/// twice.
+fn keys_in_doubt_result(error: &anyhow::Error) -> ToolResult {
+    let detail = format!("{error:#}");
+    ToolResult::error(format!(
+        "{detail}. The keys were sent. Read the window back (get_window_state) before sending \
+         them again."
+    ))
+    .with_structured(json!({
+        "code": "delivery_failed",
+        "detail": detail,
+        "effect": "unverifiable",
+        "dispatched": true,
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn keys_in_doubt_never_read_as_not_sent() {
+    let error = anyhow::Error::from(crate::input::KeysInDoubt("the app did not answer".into()))
+        .context("virtual master keyboard delivery failed");
+    let mut result = input_error_result(error);
+    cua_driver_core::recovery_hint::annotate(
+        "press_key",
+        &cua_driver_core::recovery_hint::Seed::from_args(&json!({})),
+        &mut result,
+    );
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.unwrap();
+    assert_eq!(structured["code"], "delivery_failed");
+    assert_eq!(structured["effect"], "unverifiable");
+    assert_eq!(structured["dispatched"], true);
+    let all = structured.to_string();
+    for misleading in ["foreground", "background", "nothing", "no input", "retry"] {
+        assert!(!all.contains(misleading), "{misleading}: {all}");
     }
 }
 
@@ -2391,6 +2433,8 @@ pub(crate) fn background_key_route(
             }
             Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
             Err(error) if is_popup_keyboard_grab(&error) => return Err(error),
+            // The keys went out: another route could press them twice.
+            Err(error) if error.is::<crate::input::KeysInDoubt>() => return Err(error),
             Err(error)
                 if is_grab_focus_failure(&error)
                     || is_gtk_process(pid)

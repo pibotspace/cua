@@ -270,6 +270,9 @@ back when the call ends, also when it is cancelled or times out. If the driver
 is killed meanwhile, the next one gives them back before its first input. When
 the layout is loaded anew while text is typed, typing stops with
 `typed N of M characters`: read the field before typing the rest.
+A busy app gets up to 3 s to handle such keys. If it does not answer by then,
+the call fails with `dispatched: true`: the text may be in, whole or in part, so
+look before typing again.
 
 The parts of a web date or time field read as what they show ("05"), and have
 no value while they are empty.

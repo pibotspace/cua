@@ -681,7 +681,7 @@ pub(crate) fn type_xtest(
     })?;
     if !guards.is_empty() {
         sync(conn)?;
-        std::thread::sleep(Duration::from_millis(10));
+        super::give_back_once_read(conn, None, guards).map_err(failed)?;
     }
     Ok(())
 }

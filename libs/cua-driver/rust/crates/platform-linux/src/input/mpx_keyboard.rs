@@ -734,7 +734,15 @@ fn deliver(
         let confirm_at = confirm_points(steps);
         for (sent, step) in steps.iter().enumerate() {
             if step.press {
-                borrowed.check_still_bound(step.x_keycode())?;
+                borrowed
+                    .check_still_bound(step.x_keycode())
+                    .map_err(|error| {
+                        if sent == 0 {
+                            error
+                        } else {
+                            keys_in_doubt(format!("virtual keyboard: {error:#}"))
+                        }
+                    })?;
             }
             delivery.write(*step)?;
             borrowed.mark_sent(step.x_keycode());
@@ -755,20 +763,24 @@ fn deliver(
                 sleep(pause);
             }
             if confirm_at.binary_search(&sent).is_ok() && !delivery.read_all() {
-                bail!(
+                return Err(keys_in_doubt(format!(
                     "virtual keyboard: the X server read {} of the first {} characters, \
                      then nothing for {DELIVERY_CONFIRM_TIMEOUT:?}; the rest was not sent",
                     characters(&steps[..delivery.read]),
                     characters(&steps[..=sent])
-                );
+                )));
             }
         }
         let delivery_confirmed = delivery.read_all();
-        // The raw event proves the server consumed the transition; give the
-        // toolkit a beat to translate it under any temporary remap before the
-        // keymap is restored.
+        // The raw event proves only that the server consumed the transition.
+        // The app translates it later, and has to do so under any temporary
+        // remap, before the keymap is restored.
+        let read = borrowed.wait_until_read(keymap_conn, &[target_window as u32]);
         sleep(borrowed.idle_left().max(Duration::from_millis(30)));
         let _ = keymap_conn.get_input_focus()?.reply();
+        if !read {
+            return Err(keys_in_doubt(format!("virtual keyboard: {NOT_READ}")));
+        }
         let virtual_focus_held = xi_get_focus(display, ids.keyboard_id) == Some(window);
         let core_focus_unchanged = core_focus(display) == core_before;
         if !delivery_confirmed {

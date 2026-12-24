@@ -723,6 +723,10 @@ fn a_text_that_stopped_halfway_never_counts_as_not_sent() {
     for (error, sent) in [
         ("typed 3 of 9 characters: the keyboard layout changed", true),
         (
+            "typed 10 of 10 characters: the app did not confirm reading the last keys",
+            true,
+        ),
+        (
             "foreground_timeout: the call ran out of time, so no further input was sent",
             true,
         ),

@@ -109,7 +109,29 @@ const PING_TIMEOUT: Duration = Duration::from_secs(1);
 /// looks a key up later than this after it was sent reads `NoSymbol`
 /// (pinned by `spare_keycode_restore_tests`).
 const SPARE_KEYCODE_IDLE: Duration = Duration::from_millis(150);
+/// How long an app may take to say that it has handled the keys on borrowed
+/// keycodes before these go back all the same.
+const READ_WITHIN: Duration = Duration::from_secs(3);
 const LAYOUT_CHANGED: &str = "the keyboard layout changed while the text was being typed";
+const NOT_READ: &str = "the app did not confirm reading the last keys, so some may be missing";
+
+/// Keys went out, and whether all of them arrived is not known. The caller
+/// has to look before it sends anything again, by any route.
+#[derive(Debug)]
+pub(crate) struct KeysInDoubt(pub(crate) String);
+
+impl std::fmt::Display for KeysInDoubt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeysInDoubt {}
+
+fn keys_in_doubt(text: impl Into<String>) -> anyhow::Error {
+    KeysInDoubt(text.into()).into()
+}
+
 static PING_SERIAL: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Debug)]
@@ -3926,10 +3948,15 @@ fn type_text_with_preflight<G>(
 }
 
 fn typed_so_far(typed: usize, text: &str, error: &anyhow::Error) -> anyhow::Error {
-    anyhow!(
+    let so_far = format!(
         "typed {typed} of {} characters: {error:#}",
         text.chars().count()
-    )
+    );
+    if typed == 0 {
+        anyhow!(so_far)
+    } else {
+        keys_in_doubt(so_far)
+    }
 }
 
 fn type_text_in_spare_batches<G>(
@@ -3939,7 +3966,6 @@ fn type_text_in_spare_batches<G>(
     mut send: impl FnMut(u8, bool) -> Result<()>,
     mut finish: impl FnMut() -> bool,
 ) -> Result<()> {
-    let total = text.chars().count();
     let spares = match mapping.keysyms_per_keycode as usize {
         0 => 0,
         per => mapping
@@ -3971,9 +3997,7 @@ fn type_text_in_spare_batches<G>(
                         // Another program took one meanwhile: type what has
                         // a keycode, then lend those to the rest.
                         Err(_) if remapped > 0 => break,
-                        Err(error) => {
-                            bail!("typed {typed} of {total} characters: {error:#}")
-                        }
+                        Err(error) => return Err(typed_so_far(typed, text, &error)),
                     };
                     remapped += 1;
                     guards.extend(guard);
@@ -3988,10 +4012,11 @@ fn type_text_in_spare_batches<G>(
             send(keycode, needs_shift)?;
             typed += 1;
         }
-        if !finish() && rest.peek().is_some() {
-            bail!(
-                "typed {typed} of {total} characters: the client has not confirmed reading the keys on the spare keycodes the next characters need"
-            );
+        if !finish() {
+            if rest.peek().is_some() {
+                return Err(typed_so_far(typed, text, &anyhow!("the client has not confirmed reading the keys on the spare keycodes the next characters need")));
+            }
+            return Err(typed_so_far(typed, text, &anyhow!(NOT_READ)));
         }
     }
     Ok(())
@@ -4252,12 +4277,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     // one — pointer events (send_click_xtest_desktop) survive, keyboard events do
     // not. Unconditional (previously only ran for spare-keycode remaps).
     let _ = conn.get_input_focus()?.reply();
-    if !guards.is_empty() {
-        // Spare-keycode remap: give the target a beat to translate the events
-        // under the temporary mapping before the guards restore it on drop.
-        sleep(Duration::from_millis(KEY_DELAY_MS));
-    }
-    drop(guards);
+    give_back_once_read(&conn, None, guards)?;
     Ok(())
 }
 
@@ -4590,16 +4610,10 @@ fn send_key_to_target(
     // Deliver releases before closing the connection, even without a key remap.
     conn.get_input_focus()?.reply()?;
 
-    // If we borrowed a spare keycode for this keysym, give the target client a
-    // moment to translate the synthetic event under the temporary mapping before
-    // we restore it. The keycode->keysym lookup is client-side, so restoring too
-    // eagerly would race delivery. A server round-trip (which only returns once
-    // our queued requests have been processed) plus a short settle keeps that
-    // race closed; the guard then reinstates the original keysyms on drop.
-    if remap_guard.is_some() || !remap_guards.is_empty() {
-        sleep(Duration::from_millis(KEY_DELAY_MS));
-    }
-    drop(remap_guard);
+    // The keycode->keysym lookup is client-side, so the target has to come to
+    // the event before a borrowed keycode goes back.
+    remap_guards.extend(remap_guard);
+    give_back_once_read(&conn, Some(window), remap_guards)?;
     settle_synthetic_events(&conn);
     Ok(())
 }
@@ -4829,7 +4843,36 @@ mod spare_keycode_restore_tests {
         assert_eq!(typed, "?".repeat(TEXT.chars().count()));
     }
 
+    /// Longer than the first ping waits, shorter than the last one does.
+    const BUSY: Duration = Duration::from_millis(1500);
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_client_busy_from_the_start_still_reads_its_spare_keycodes() {
+        assert_eq!(type_into_a_busy_reader(Some(0)), TEXT);
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_client_that_gets_busy_at_the_first_key_still_reads_its_spare_keycodes() {
+        assert_eq!(type_into_a_busy_reader(Some(1)), TEXT);
+    }
+
     fn type_into_a_late_reader(answers_ping: bool, lookup_after: Duration) -> String {
+        type_into_a_reader(answers_ping, lookup_after, None)
+    }
+
+    fn type_into_a_busy_reader(busy_after: Option<usize>) -> String {
+        type_into_a_reader(true, SPARE_KEYCODE_IDLE / 3, busy_after)
+    }
+
+    /// `busy_after`: the number of keys after which the reader stops reading
+    /// for [`BUSY`], once.
+    fn type_into_a_reader(
+        answers_ping: bool,
+        lookup_after: Duration,
+        mut busy_after: Option<usize>,
+    ) -> String {
         let mut server = Server(
             Command::new("Xvfb")
                 .args(["-displayfd", "1", "-nolisten", "tcp"])
@@ -4886,6 +4929,10 @@ mod spare_keycode_restore_tests {
             let mut ready: Option<Instant> = None;
             let deadline = Instant::now() + Duration::from_secs(5);
             while ready.is_none_or(|at| at.elapsed() < lookup_after) {
+                if busy_after == Some(keys.len()) {
+                    busy_after = None;
+                    sleep(BUSY);
+                }
                 assert!(
                     Instant::now() < deadline,
                     "the reader saw {} of {count} keys and was not ready within 5 s",
@@ -5293,7 +5340,7 @@ mod key_name_alias_tests {
             keysyms: vec!['a' as u32, 'A' as u32, 0, 0],
         };
         for (text, result) in [
-            ("你", Ok(vec![9])),
+            ("你", Err("typed 1 of 1 characters: the app did not confirm reading the last keys, so some may be missing")),
             ("你好", Err("typed 1 of 2 characters: the client has not confirmed reading the keys on the spare keycodes the next characters need")),
         ] {
             let mut events = Vec::new();
@@ -5420,6 +5467,29 @@ impl<'a> BorrowedKeycodes<'a> {
         })
     }
 
+    /// Wait until the apps behind `windows` have handled the keys sent so far.
+    /// An app looks a key up when it comes to the event, so a busy one would
+    /// find the keycodes empty, or lent to the next characters. False when one
+    /// that takes part in the ping did not answer within [`READ_WITHIN`].
+    fn wait_until_read(&mut self, conn: &RustConnection, windows: &[Window]) -> bool {
+        if self.last_key.is_none() {
+            return true;
+        }
+        let asked = Instant::now();
+        let mut read = true;
+        for &window in windows {
+            let left = READ_WITHIN.saturating_sub(asked.elapsed());
+            match sync_client_within(conn, Some(window), left) {
+                // The answer does not prove the lookup: the idle time starts
+                // only now.
+                ClientSync::Confirmed => self.last_key = Some(Instant::now()),
+                ClientSync::Unsupported => {}
+                ClientSync::Unanswered => read = false,
+            }
+        }
+        read
+    }
+
     fn restore(&mut self) {
         sleep(self.idle_left());
         borrowed_keycode::give_back(&mut self.guards);
@@ -5431,6 +5501,25 @@ impl Drop for BorrowedKeycodes<'_> {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+/// Give back the keycodes of a key just sent to `window`, or to the window
+/// that has the keyboard, once its app has handled it.
+fn give_back_once_read(
+    conn: &RustConnection,
+    window: Option<Window>,
+    guards: Vec<RemappedKeycode<'_>>,
+) -> Result<()> {
+    if guards.is_empty() {
+        return Ok(());
+    }
+    let window = window.or_else(|| Some(conn.get_input_focus().ok()?.reply().ok()?.focus));
+    let mut borrowed = BorrowedKeycodes::new(guards);
+    borrowed.last_key = Some(Instant::now());
+    if !borrowed.wait_until_read(conn, window.as_slice()) {
+        return Err(keys_in_doubt(NOT_READ));
+    }
+    Ok(())
 }
 
 /// Whether a text may borrow `keycode`: every keysym slot is NoSymbol (0) — i.e.
@@ -5590,13 +5679,13 @@ impl<'a> TextClient<'a> {
     }
 
     fn release(&mut self) -> bool {
+        // Also asks a window that was too busy to answer while the keycodes
+        // were being borrowed.
         let sent = std::mem::take(&mut self.sent);
-        for &window in &sent {
-            self.ping(window);
-        }
+        let read = self.borrowed.wait_until_read(self.conn, &sent);
         self.borrowed.restore();
-        let unanswered = std::mem::take(&mut self.unanswered);
-        !sent.iter().any(|window| unanswered.contains(window))
+        self.unanswered.clear();
+        read
     }
 }
 
@@ -5607,6 +5696,14 @@ impl Drop for TextClient<'_> {
 }
 
 fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
+    sync_client_within(conn, window, PING_TIMEOUT)
+}
+
+fn sync_client_within(
+    conn: &RustConnection,
+    window: Option<Window>,
+    limit: Duration,
+) -> ClientSync {
     let atom = |name: &str| {
         conn.intern_atom(false, name.as_bytes())
             .ok()?
@@ -5634,8 +5731,18 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
     {
         return ClientSync::Unanswered;
     }
-    let deadline = std::time::Instant::now() + PING_TIMEOUT;
-    while std::time::Instant::now() < deadline {
+    const LOOK_FOR_WINDOW: Duration = Duration::from_millis(100);
+    let deadline = Instant::now() + limit;
+    let mut look = Instant::now() + LOOK_FOR_WINDOW;
+    while Instant::now() < deadline {
+        if Instant::now() >= look {
+            // The keys may have closed it: nobody is left to answer.
+            let alive = conn.get_window_attributes(window).map(|it| it.reply());
+            if matches!(alive, Ok(Err(x11rb::errors::ReplyError::X11Error(_)))) {
+                return ClientSync::Unsupported;
+            }
+            look = Instant::now() + LOOK_FOR_WINDOW;
+        }
         match conn.poll_for_event() {
             Ok(Some(x11rb::protocol::Event::ClientMessage(pong)))
                 if pong.type_ == protocols
