@@ -179,23 +179,92 @@ fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url))
 }
 
+/// How the setup URL gets into the address field.
+///
+/// A paste is the sturdier way: the exact string arrives in one operation.
+/// Typed keys pass through the user's input method and keyboard layout, and
+/// some virtual-keyboard seats drop punctuation, so `chrome://inspect` could
+/// arrive as `inspect`, a search term. But a paste borrows the user's clipboard,
+/// and only plain text can be put back as it was. With anything else on it, such
+/// as a picture, files or formatted text, or when it cannot be read, the URL is
+/// typed and the clipboard is left alone.
+#[derive(Debug, PartialEq, Eq)]
+enum AddressWay {
+    Paste { previous: String },
+    Type,
+}
+
+impl AddressWay {
+    fn choose(clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend) -> Self {
+        let only_text = clipboard.available_formats().is_ok_and(|formats| {
+            !formats.is_empty() && formats.iter().all(|format| is_plain_text_format(format))
+        });
+        if !only_text {
+            return Self::Type;
+        }
+        match clipboard.read_text() {
+            // A failed read can come back as empty text.
+            Ok(Some(previous)) if !previous.is_empty() => Self::Paste { previous },
+            _ => Self::Type,
+        }
+    }
+
+    fn failure_note(&self) -> &'static str {
+        match self {
+            Self::Paste { .. } => {
+                "The address was pasted, so this means the browser rejected or redirected the URL \
+                 rather than that a keystroke was dropped. The text that was on the clipboard is \
+                 put back at this point, unless something newer was copied"
+            }
+            Self::Type => {
+                "The address was typed, because the clipboard was empty, could not be read or \
+                 holds more than plain text, which a paste would have lost. An active input \
+                 method or the keyboard layout can change typed letters: switch the input method \
+                 off, or copy some plain text, then try again"
+            }
+        }
+    }
+}
+
+/// Whether a clipboard format is plain text, or only describes the clipboard.
+fn is_plain_text_format(format: &str) -> bool {
+    matches!(
+        format,
+        "UTF8_STRING"
+            | "STRING"
+            | "TEXT"
+            | "COMPOUND_TEXT"
+            | "TARGETS"
+            | "TIMESTAMP"
+            | "MULTIPLE"
+            | "SAVE_TARGETS"
+            | "text/plain"
+    ) || format.starts_with("text/plain;")
+}
+
+/// The user's clipboard while it holds `ours`. Dropping this puts `previous`
+/// back, unless something else has been copied meanwhile: that is newer, and
+/// the user's.
+struct BorrowedClipboard<'a> {
+    clipboard: &'a dyn cua_driver_core::clipboard::ClipboardBackend,
+    ours: &'a str,
+    previous: &'a str,
+}
+
+impl Drop for BorrowedClipboard<'_> {
+    fn drop(&mut self) {
+        if matches!(self.clipboard.read_text(), Ok(Some(now)) if now == self.ours) {
+            let _ = self.clipboard.write_text(self.previous.to_owned());
+        }
+    }
+}
+
 /// Navigate the approved window to its fixed setup page.
 ///
-/// This mirrors the macOS and Windows adapters rather than synthesizing the URL
-/// keystroke by keystroke: write the whole URL into the address field through
-/// the accessibility API, read it back to prove it landed, and only then commit
-/// with a single Enter. `set_text_contents` is the AT-SPI counterpart of UIA's
-/// `ValuePattern::SetValue` and AppKit's `AXValue`.
-///
-/// Per-character synthesis was the wrong primitive here. XTEST keysym lookup is
-/// keyboard-layout dependent and wlroots virtual-keyboard seats drop
-/// punctuation, so `chrome://inspect` could arrive as `inspect` — which the
-/// omnibox treats as a search term, silently navigating to a search-engine
-/// results page. Nothing downstream could tell that apart from a slow-loading
-/// setup page, so the flow reported a readiness timeout while leaving the user
-/// on someone else's website. Writing the value whole removes the layout
-/// dependency, and the read-back turns any residual mangling into an immediate,
-/// accurate refusal.
+/// The URL goes into the address field as [`AddressWay`] says, a single Enter
+/// commits it, and only the page that then shows decides: a mangled URL can end
+/// on a search results page, which is reported as a refusal and never as a page
+/// that is slow to load.
 fn trusted_setup_navigation(
     pid: u32,
     window_id: u64,
@@ -247,39 +316,60 @@ fn trusted_setup_navigation(
         std::thread::sleep(Duration::from_millis(150));
     }
 
-    // Transfer the URL through the clipboard rather than the keyboard.
-    //
     // Chromium's AT-SPI bridge does not honour EditableText writes on the
     // omnibox, so the accessibility set-value that macOS (`AXValue`) and
     // Windows (`ValuePattern::SetValue`) rely on has no working counterpart
-    // here. A paste keeps the property that actually matters: the exact string
-    // arrives in one operation, with no per-keysym synthesis to be mistranslated
-    // by the active layout or dropped by a virtual-keyboard seat. `ctrl+a` and
-    // `ctrl+v` are plain letters, so they carry no layout dependency of their own.
-    let restore = clipboard.read_text().ok().flatten();
-    clipboard
-        .write_text(descriptor.setup_url.to_owned())
-        .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
-    let paste = with_target_foreground(pid, window_id, session_policy().setup, || {
+    // here. `ctrl+a` and `ctrl+v` are plain letters, so they carry no layout
+    // dependency of their own.
+    let way = AddressWay::choose(clipboard);
+    // Puts the clipboard back when this function returns, on every path: once
+    // the page shows, or after EXISTING_PROFILE_SETUP_READY_TIMEOUT. Not
+    // sooner: a browser that pastes late would otherwise paste the user's own
+    // text, and the Enter below would send it to a search engine.
+    let _borrowed = match &way {
+        AddressWay::Paste { previous } => {
+            let borrowed = BorrowedClipboard {
+                clipboard,
+                ours: descriptor.setup_url,
+                previous,
+            };
+            clipboard
+                .write_text(descriptor.setup_url.to_owned())
+                .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
+            Some(borrowed)
+        }
+        AddressWay::Type => None,
+    };
+    with_target_foreground(pid, window_id, session_policy().setup, || {
         if wayland {
             crate::wayland::hotkey_focused(&["ctrl".to_owned(), "a".to_owned()])?;
-            std::thread::sleep(Duration::from_millis(60));
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "v".to_owned()])
         } else {
             crate::input::send_key_xtest("a", &["ctrl"])?;
-            std::thread::sleep(Duration::from_millis(60));
-            crate::input::send_key_xtest("v", &["ctrl"])
         }
-    });
-    // The user's clipboard is theirs; put it back whether or not the paste took.
+        std::thread::sleep(Duration::from_millis(60));
+        match (&way, wayland) {
+            (AddressWay::Paste { .. }, true) => {
+                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "v".to_owned()])
+            }
+            (AddressWay::Paste { .. }, false) => crate::input::send_key_xtest("v", &["ctrl"]),
+            // The browser may complete a typed address from its history, with
+            // the added part selected. Delete drops it, and does nothing at the
+            // end of an address that was not completed.
+            (AddressWay::Type, true) => {
+                crate::wayland::type_text_focused(descriptor.setup_url)?;
+                std::thread::sleep(Duration::from_millis(120));
+                crate::wayland::press_key_focused("delete")
+            }
+            (AddressWay::Type, false) => {
+                crate::input::send_type_text_xtest(descriptor.setup_url)?;
+                std::thread::sleep(Duration::from_millis(120));
+                crate::input::send_key_xtest("delete", &[])
+            }
+        }
+    })?;
     std::thread::sleep(Duration::from_millis(120));
-    if let Some(previous) = restore {
-        let _ = clipboard.write_text(previous);
-    }
-    paste?;
 
-    // Commit. Enter is the one synthesized keystroke left, and it carries no
-    // layout dependency.
+    // Commit. Enter carries no layout dependency.
     with_target_foreground(pid, window_id, session_policy().setup, || {
         if wayland {
             crate::wayland::hotkey_focused(&["enter".to_owned()])
@@ -320,11 +410,12 @@ fn trusted_setup_navigation(
                 .and_then(|node| node.name.clone())
                 .unwrap_or_else(|| "no document".to_owned());
             anyhow::bail!(
-                "the approved {} window did not reach its fixed setup page; it is showing {:?}. \
-                 The address field is written through the clipboard, so this means the browser \
-                 rejected or redirected the URL rather than that a keystroke was dropped",
+                "the approved {} window did not reach its fixed setup page within {} seconds; it is \
+                 showing {:?}. {}",
                 descriptor.product_name,
-                landed
+                EXISTING_PROFILE_SETUP_READY_TIMEOUT.as_secs(),
+                landed,
+                way.failure_note()
             );
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -507,7 +598,7 @@ pub fn abort_pending(pid: u32, window_id: u64, error: BrowserRefusal) -> Browser
 
 /// Navigate the exact window to its fixed setup page. Under niri this route
 /// has no foreground path: it focuses the window through the GNOME Shell
-/// helper and writes the address field through the user's clipboard, so it
+/// helper and may write the address field through the user's clipboard, so it
 /// refuses before any input and before the clipboard is read or written.
 fn open_setup_page(
     pid: u32,
@@ -521,8 +612,8 @@ fn open_setup_page(
             BrowserRefusalCode::BrowserRouteUnavailable,
             format!(
                 "existing-profile {} setup has no niri foreground route: it would focus the \
-                 window through the GNOME Shell helper and paste the setup address through \
-                 the clipboard; nothing was sent and the clipboard was not touched",
+                 window through the GNOME Shell helper and might paste the setup address \
+                 through the clipboard; nothing was sent and the clipboard was not touched",
                 descriptor.product_name
             ),
         ));
@@ -863,6 +954,111 @@ mod tests {
         fn write_file_url(&self, _: &str) -> Result<(), String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    /// A clipboard with `formats`; `text` is what a text read returns.
+    struct FakeClipboard {
+        formats: Result<Vec<String>, String>,
+        text: Mutex<Option<String>>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeClipboard {
+        fn new(formats: &[&str], text: Option<&str>) -> Self {
+            Self {
+                formats: Ok(formats.iter().map(|format| (*format).to_owned()).collect()),
+                text: Mutex::new(text.map(str::to_owned)),
+                writes: Default::default(),
+            }
+        }
+        fn text(&self) -> Option<String> {
+            self.text.lock().unwrap().clone()
+        }
+    }
+
+    impl cua_driver_core::clipboard::ClipboardBackend for FakeClipboard {
+        fn available_formats(&self) -> Result<Vec<String>, String> {
+            self.formats.clone()
+        }
+        fn read_text(&self) -> Result<Option<String>, String> {
+            Ok(self.text())
+        }
+        fn write_text(&self, text: String) -> Result<(), String> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.text.lock().unwrap() = Some(text);
+            Ok(())
+        }
+        fn write_image(&self, _: &str) -> Result<(), String> {
+            unreachable!("setup never writes a picture")
+        }
+        fn write_file_url(&self, _: &str) -> Result<(), String> {
+            unreachable!("setup never writes a file")
+        }
+    }
+
+    #[test]
+    fn only_a_clipboard_of_plain_text_is_borrowed() {
+        let text = [
+            "TIMESTAMP",
+            "TARGETS",
+            "UTF8_STRING",
+            "STRING",
+            "text/plain;charset=utf-8",
+        ];
+        assert_eq!(
+            AddressWay::choose(&FakeClipboard::new(&text, Some("mine"))),
+            AddressWay::Paste {
+                previous: "mine".to_owned()
+            }
+        );
+        for formats in [
+            &["TARGETS", "image/png"][..],
+            &[
+                "text/uri-list",
+                "x-special/gnome-copied-files",
+                "UTF8_STRING",
+            ],
+            &["text/html", "text/plain"],
+            &["text/plain", "application/x-unknown"],
+            &[],
+        ] {
+            let clipboard = FakeClipboard::new(formats, Some("mine"));
+            assert_eq!(
+                AddressWay::choose(&clipboard),
+                AddressWay::Type,
+                "{formats:?}"
+            );
+            assert_eq!(clipboard.writes.into_inner(), 0);
+        }
+        // Text that cannot be read, and a clipboard that does not answer.
+        for unread in [None, Some("")] {
+            assert_eq!(
+                AddressWay::choose(&FakeClipboard::new(&text, unread)),
+                AddressWay::Type
+            );
+        }
+        let mut silent = FakeClipboard::new(&text, Some("mine"));
+        silent.formats = Err("no answer".to_owned());
+        assert_eq!(AddressWay::choose(&silent), AddressWay::Type);
+    }
+
+    #[test]
+    fn a_borrowed_clipboard_is_put_back_unless_something_newer_is_on_it() {
+        let clipboard = FakeClipboard::new(&["UTF8_STRING"], Some("ours"));
+        let borrow = || BorrowedClipboard {
+            clipboard: &clipboard,
+            ours: "ours",
+            previous: "mine",
+        };
+        drop(borrow());
+        assert_eq!(clipboard.text().as_deref(), Some("mine"));
+
+        for newer in [Some("copied meanwhile"), None] {
+            *clipboard.text.lock().unwrap() = newer.map(str::to_owned);
+            drop(borrow());
+            assert_eq!(clipboard.text().as_deref(), newer);
         }
     }
 
