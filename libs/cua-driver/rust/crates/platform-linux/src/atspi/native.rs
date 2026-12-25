@@ -6469,6 +6469,77 @@ pub fn perform_action_at_point_in(
     )
 }
 
+/// Whether what is drawn at a point of a GTK 4 window may be another element
+/// than the one told there: the places around it lead to different ones, or
+/// there is nothing to press. `false` for every other toolkit.
+pub(crate) fn may_be_a_neighbour(pid: u32, xid: u64, win_x: i32, win_y: i32) -> bool {
+    let Some((window, point)) = gtk4_window_and_point(pid, xid, (win_x, win_y)) else {
+        return false;
+    };
+    let told = bounded_for(
+        INPUT_QUERY_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let app = app_for_pid(conn, pid)
+                .await?
+                .context("no AT-SPI application")?;
+            let (places, tops) = gtk4::gtk4_places_in_app(conn, &window, &app).await;
+            let (top, space) = match places {
+                gtk4::Gtk4Places::AsReported => return Ok(false),
+                gtk4::Gtk4Places::In(ordinal, space) => (
+                    tops.get(ordinal).context("the window is gone")?.clone(),
+                    space,
+                ),
+                gtk4::Gtk4Places::Unknown => return Ok(true),
+            };
+            let stacking = SiblingStacking::of_app(&app).await;
+            let at = space.to_window(point);
+            let target = |(x, y): (i32, i32)| {
+                let top = top.clone();
+                async move { at_point_target(&descend_at_point(conn, top, x, y, stacking).await).await }
+            };
+            let Some(wanted) = target(at).await else {
+                return Ok(true);
+            };
+            for place in gtk4::places_around(at) {
+                if target(place).await.as_ref() != Some(&wanted) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        || Ok(true),
+    );
+    told.unwrap_or(true)
+}
+
+/// What a press on this chain would act on: its deepest item to select or
+/// element with an activation.
+async fn at_point_target(chain: &[HitNode<'_>]) -> Option<RawObjectRef> {
+    let deepest = chain.len().checked_sub(1)?;
+    for (depth, node) in chain.iter().enumerate().rev() {
+        let role = call(node.acc.get_role_name()).await?.ok()?;
+        if is_selectable_item_role(&role) {
+            return Some(node.oref.clone());
+        }
+        if is_passive_role(&role)
+            || !call(node.acc.get_interfaces())
+                .await?
+                .ok()?
+                .contains(Interface::Action)
+        {
+            continue;
+        }
+        let proxies = call(node.acc.proxies()).await?.ok()?;
+        let action = call(proxies.action()).await?.ok()?;
+        let actions = action_names(&action).await;
+        if at_point_activation_index(&role, &actions, depth == deepest).is_some() {
+            return Some(node.oref.clone());
+        }
+    }
+    None
+}
+
 /// The GTK 4 window of a click at a window-local point, with that point on
 /// the screen. `None` for every other toolkit. Blocking.
 fn gtk4_window_and_point(

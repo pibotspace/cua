@@ -16,7 +16,8 @@
 //! back here. A header bar's, a box's or a popover's is not, and a margin has
 //! been seen counted twice, so places inside those may be some pixels off.
 //! GTK's own answer to what is at a point comes from the same sums, so it is
-//! no check on that.
+//! no check on that; before a press at a point, [`places_around`] it have to
+//! lead to the same element.
 //!
 //! The window read, the bounds of one element, the hit test and the click at a
 //! point all go through [`WindowSpace`], one way or the other.
@@ -145,6 +146,36 @@ impl WindowSpace {
             y.saturating_sub(self.origin.1).div_euclid(self.scale),
         )
     }
+}
+
+/// The farthest an element was seen beside the place told for it, in the
+/// window's units, either way: title bars and popovers 6 to 9 before it, a
+/// calculator's keys 12 behind it.
+const PLACE_ERROR: i32 = 12;
+
+/// The places around `(x, y)` that the element drawn there may be told at.
+pub(super) fn places_around((x, y): (i32, i32)) -> impl Iterator<Item = (i32, i32)> {
+    let steps = [-PLACE_ERROR, 0, PLACE_ERROR];
+    steps
+        .into_iter()
+        .flat_map(move |dx| {
+            steps
+                .into_iter()
+                .map(move |dy| (x.saturating_add(dx), y.saturating_add(dy)))
+        })
+        .filter(move |place| *place != (x, y))
+}
+
+#[cfg(test)]
+#[test]
+fn a_point_near_an_edge_has_the_neighbour_around_it() {
+    // Two title bar buttons as told; the first is drawn 6 to the right of it.
+    let one = |(x, y): (i32, i32)| (-6..63).contains(&x) && (0..34).contains(&y);
+    assert!(places_around((28, 17)).all(one));
+    // 3 inside the first one's drawn right edge.
+    assert!(!places_around((66, 17)).all(one));
+    assert!(places_around((66, 17)).any(one));
+    assert_eq!(places_around((0, 0)).count(), 8);
 }
 
 /// How to place the elements of a GTK 4 window.

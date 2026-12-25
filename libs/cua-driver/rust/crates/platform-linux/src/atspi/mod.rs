@@ -524,6 +524,11 @@ pub fn perform_action_at_point_in(
     win_y: i32,
     skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
+    if native::may_be_a_neighbour(pid, xid, win_x, win_y) {
+        // Every rung below would go by the same places.
+        tracing::debug!("({win_x}, {win_y}) may be another element's; no AT-SPI press there");
+        return Ok(None);
+    }
     if xid != 0 {
         if let Some((ox, oy)) = native::x11_window_origin(xid) {
             if let Some(popup) = crate::input::popup_under_screen_point(win_x + ox, win_y + oy) {
