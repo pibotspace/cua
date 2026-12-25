@@ -270,6 +270,11 @@ pub fn truncation_note(
              by pixel (x,y) off the screenshot"
                 .to_owned(),
         ),
+        Some("page_loading") => (
+            "the page this window shows is still loading, and only another tab's page was there"
+                .to_owned(),
+            "retry in a moment; if it stays so, bring the window to the front".to_owned(),
+        ),
         other => (
             other.unwrap_or("the walk stopped early").to_owned(),
             format!("retry with a larger timeout_ms (e.g. 5000) {NARROW}"),
@@ -450,7 +455,7 @@ mod tests {
     /// partial tree back (#4720).
     #[test]
     fn truncation_note_remedy_matches_the_cut() {
-        let cases: [(Option<&str>, &str, &[&str]); 6] = [
+        let cases: [(Option<&str>, &str, &[&str]); 7] = [
             (
                 Some("timeout"),
                 "retry with a larger timeout_ms (e.g. 5000) or narrow with query / max_depth.",
@@ -476,6 +481,11 @@ mod tests {
                 "retry with a max_elements above that container's child count, or act inside it \
                  by pixel (x,y) off the screenshot.",
                 &["timeout_ms", "query"],
+            ),
+            (
+                Some("page_loading"),
+                "retry in a moment; if it stays so, bring the window to the front.",
+                &["timeout_ms", "max_elements", "query"],
             ),
             (
                 None,

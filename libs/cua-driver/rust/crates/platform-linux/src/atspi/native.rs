@@ -2054,9 +2054,11 @@ async fn collect_visited_bounded_opts<'a>(
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
-    // The pages each window names as the ones it shows, asked for once.
-    let mut named_pages: std::collections::HashMap<usize, Vec<RawObjectRef>> =
+    // The pages each window names as the ones it shows, asked for once. `None`
+    // while the page it shows is still loading.
+    let mut named_pages: std::collections::HashMap<usize, Option<Vec<RawObjectRef>>> =
         std::collections::HashMap::new();
+    let (all_windows, whole_budget) = (stack.clone(), budget);
 
     while let Some((oref, depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
         if budget == 0 {
@@ -2218,10 +2220,32 @@ async fn collect_visited_bounded_opts<'a>(
             let named = match named_pages.entry(frame_ordinal) {
                 std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
                 std::collections::hash_map::Entry::Vacant(first) => {
-                    first.insert(embedded_pages(conn, &seeds[frame_ordinal]).await)
+                    // Another window's page is not worth the asked one's time.
+                    let asked = scoped_frame.is_none_or(|scope| scope == frame_ordinal);
+                    let (shown, waited) = pages_shown(conn, &seeds[frame_ordinal], asked).await;
+                    let named = matches!(shown, PagesShown::Named(_));
+                    let pages = first.insert(match shown {
+                        PagesShown::Named(pages) => Some(pages),
+                        PagesShown::Unsaid => Some(Vec::new()),
+                        PagesShown::Loading => None,
+                    });
+                    // The page shown came into the tree during the wait, maybe
+                    // in a part that was already read: begin again, once.
+                    if named && waited {
+                        visited.clear();
+                        huge_containers.clear();
+                        menubar_children.clear();
+                        stack = all_windows.clone();
+                        budget = whole_budget;
+                        continue;
+                    }
+                    pages
                 }
             };
-            if is_page_of_another_tab(&oref, named) {
+            if named
+                .as_ref()
+                .is_none_or(|named| is_page_of_another_tab(&oref, named))
+            {
                 huge_containers.retain(|(_, at)| *at < visited.len());
                 continue;
             }
@@ -2538,6 +2562,14 @@ async fn collect_visited_bounded_opts<'a>(
         });
     }
 
+    // Left out was another tab's page; the one shown is not in the tree yet.
+    // Another window's page is no gap in a read of the window asked for.
+    let is_loading = named_pages.iter().any(|(ordinal, pages)| {
+        pages.is_none() && scoped_frame.is_none_or(|scope| scope == *ordinal)
+    });
+    if truncation.is_none() && is_loading {
+        truncation = Some("page_loading");
+    }
     if truncation.is_none() && !huge_containers.is_empty() {
         for (count, at) in &huge_containers {
             dlog!(
@@ -2677,6 +2709,121 @@ async fn embedded_pages(
     pages
 }
 
+/// What a window says about the web pages it shows.
+enum PagesShown {
+    Named(Vec<RawObjectRef>),
+    /// It has named its page before and names none now: that page is being
+    /// loaded anew, and any other one in the window is another tab's.
+    Loading,
+    /// It never named one, so nothing can be told.
+    Unsaid,
+}
+
+/// What was learnt about a window of a toolkit that names its pages.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Naming {
+    /// It has named a page at least once.
+    named_before: bool,
+    /// The last full wait brought no name, so the next one is spared.
+    waited_in_vain: bool,
+}
+
+impl Naming {
+    /// After a look at the window: whether it named a page, and whether the
+    /// look had the full [`NAMING_PATIENCE`].
+    fn after(self, named: bool, waited_in_full: bool) -> Self {
+        Self {
+            named_before: self.named_before || named,
+            waited_in_vain: !named && (self.waited_in_vain || waited_in_full),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_is_waited_for_once_until_it_names_a_page_again() {
+    let new = Naming::default();
+    // Never named a page: one full wait, then none, and nothing is refused.
+    assert!(!new.after(false, false).waited_in_vain);
+    let silent = new.after(false, true);
+    assert!(silent.waited_in_vain && !silent.named_before);
+    assert_eq!(silent.after(false, false), silent);
+    // Named one before: that is kept, and naming one again renews the wait.
+    let named = silent.after(true, false);
+    assert!(named.named_before && !named.waited_in_vain);
+    let gone = named.after(false, true);
+    assert!(gone.named_before && gone.waited_in_vain);
+    assert_eq!(gone.after(true, false), named);
+}
+
+/// How long a page may take from leaving the tree until the window names the
+/// one loaded in its place (measured: up to 1.4 s).
+const NAMING_PATIENCE: Duration = Duration::from_millis(1400);
+
+fn namings() -> &'static Mutex<HashMap<(String, String), Naming>> {
+    static NAMINGS: OnceLock<Mutex<HashMap<(String, String), Naming>>> = OnceLock::new();
+    NAMINGS.get_or_init(Mutex::default)
+}
+
+/// The pages `window` shows. With `patient`, a window that names none is given
+/// time to name the page it loads. Only Firefox and its kin name their pages,
+/// so no other toolkit is waited for. The flag says whether it waited.
+async fn pages_shown(
+    conn: &AccessibilityConnection,
+    window: &RawObjectRef,
+    patient: bool,
+) -> (PagesShown, bool) {
+    /// Bus names are never used again, so old windows only take up room.
+    const WINDOWS_KEPT: usize = 256;
+    let mut pages = embedded_pages(conn, window).await;
+    let names_pages = match call(accessible_for(conn, window)).await {
+        Some(Ok(acc)) => toolkit_of(&acc)
+            .await
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("gecko")),
+        _ => false,
+    };
+    if !names_pages {
+        let shown = if pages.is_empty() {
+            PagesShown::Unsaid
+        } else {
+            PagesShown::Named(pages)
+        };
+        return (shown, false);
+    }
+    let key = (window.name.clone(), window.path.clone());
+    let lock = || {
+        namings()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let known = lock().get(&key).copied().unwrap_or_default();
+    let patience = NAMING_PATIENCE.min(remaining_budget() / 2);
+    let waits = patient && pages.is_empty() && !known.waited_in_vain;
+    if waits {
+        let until = tokio::time::Instant::now() + patience;
+        while pages.is_empty() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pages = embedded_pages(conn, window).await;
+        }
+    }
+    let mut namings = lock();
+    if namings.len() >= WINDOWS_KEPT && !namings.contains_key(&key) {
+        namings.clear();
+    }
+    // Read anew: another call may have seen a name during the wait.
+    let known = namings.get(&key).copied().unwrap_or_default();
+    let now = known.after(!pages.is_empty(), waits && patience == NAMING_PATIENCE);
+    namings.insert(key, now);
+    let shown = if !pages.is_empty() {
+        PagesShown::Named(pages)
+    } else if now.named_before {
+        PagesShown::Loading
+    } else {
+        PagesShown::Unsaid
+    };
+    (shown, waits)
+}
+
 /// Whether `page`, a web page that does not say it is showing, belongs to
 /// another tab: its window names the pages it shows, and this is none of them.
 fn is_page_of_another_tab(page: &RawObjectRef, named: &[RawObjectRef]) -> bool {
@@ -2741,31 +2888,39 @@ async fn says_showing(conn: &AccessibilityConnection, node: &RawObjectRef) -> Op
 }
 
 /// Whether `object_ref` is in a web page its window no longer shows, because
-/// the person went to another tab. False whenever that cannot be told, as for
-/// a covered window that does not name its page.
+/// the person went to another tab, also while that tab still loads. False
+/// whenever that cannot be told, as for a covered window that never names its
+/// page.
 pub fn is_on_a_page_left_ref(object_ref: &ObjectRef) -> bool {
     bounded_for(
         PAGE_LEFT_BUDGET,
         async {
-            let node = raw_ref(object_ref);
-            let left = async {
-                let conn = shared_connection().await.ok()?;
-                // An element in sight answers at once.
-                if says_showing(conn, &node).await? {
-                    return Some(false);
-                }
-                let (page, window) = page_and_window_of(conn, &node).await?;
-                if says_showing(conn, &page).await? {
-                    return Some(false);
-                }
-                let named = embedded_pages(conn, &window).await;
-                Some(is_page_of_another_tab(&page, &named))
-            };
-            Ok(left.await.unwrap_or(false))
+            let conn = shared_connection().await?;
+            Ok(is_on_page_left(conn, &raw_ref(object_ref)).await)
         },
         || Ok(false),
     )
     .unwrap_or(false)
+}
+
+/// See [`is_on_a_page_left_ref`].
+async fn is_on_page_left(conn: &AccessibilityConnection, node: &RawObjectRef) -> bool {
+    let left = async {
+        // An element in sight answers at once.
+        if says_showing(conn, node).await? {
+            return Some(false);
+        }
+        let (page, window) = page_and_window_of(conn, node).await?;
+        if says_showing(conn, &page).await? {
+            return Some(false);
+        }
+        Some(match pages_shown(conn, &window, true).await.0 {
+            PagesShown::Named(named) => is_page_of_another_tab(&page, &named),
+            PagesShown::Loading => true,
+            PagesShown::Unsaid => false,
+        })
+    };
+    left.await.unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -5011,7 +5166,8 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
 /// live object, never a walk.
 const REF_ACTION_BUDGET: Duration = Duration::from_secs(3);
 /// Budget for telling whether an element's page is still the one shown.
-const PAGE_LEFT_BUDGET: Duration = Duration::from_secs(1);
+/// Twice [`NAMING_PATIENCE`] and some more: a wait takes half at most.
+const PAGE_LEFT_BUDGET: Duration = Duration::from_secs(3);
 
 fn raw_ref(object_ref: &ObjectRef) -> RawObjectRef {
     RawObjectRef {
@@ -6034,6 +6190,10 @@ async fn write_into_focused_editable(
     };
     if !ifaces.contains(Interface::EditableText) {
         dlog!("focused object {} is not editable", oref.path);
+        return Ok(Some(false));
+    }
+    if is_on_page_left(conn, &raw_ref(&oref)).await {
+        dlog!("focused object {} is in a page not shown", oref.path);
         return Ok(Some(false));
     }
     match write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await {
