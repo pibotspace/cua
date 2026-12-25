@@ -4661,9 +4661,14 @@ fn at_point_activation_index(
 }
 
 /// A web document's `doDefault` dispatches no DOM click (Chromium on X11
-/// answers true and the page sees nothing), so it is never an at-point target.
+/// answers true and the page sees nothing), so it is never an at-point target,
+/// and neither is the frame around it (Firefox's takes a click beside a button
+/// the same way).
 pub(crate) fn is_web_document_role(role: &str) -> bool {
-    role.trim().eq_ignore_ascii_case("document web")
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "document web" | "document frame" | "internal frame"
+    )
 }
 
 /// What an at-point accessibility click did, for the tool result.
@@ -10942,6 +10947,10 @@ mod at_point_rules_tests {
         for deepest in [false, true] {
             assert_eq!(
                 at_point_activation_index("document web", &acts(&["doDefault"]), deepest),
+                None
+            );
+            assert_eq!(
+                at_point_activation_index("internal frame", &acts(&["click"]), deepest),
                 None
             );
         }
