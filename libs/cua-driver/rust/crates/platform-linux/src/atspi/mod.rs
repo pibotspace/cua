@@ -28,6 +28,12 @@ pub fn input_may_have_landed(error: &anyhow::Error) -> bool {
     error.is::<InputMayHaveLanded>()
 }
 
+/// Whether `error` says that the addressed element itself took no text
+/// ([`native::InsertDeclined`]), so that nothing was written.
+pub fn insert_was_declined(error: &anyhow::Error) -> bool {
+    error.is::<native::InsertDeclined>()
+}
+
 /// The outcome of an action whose effect the caller reads back from the UI
 /// before deciding anything. One that failed after it was sent may have
 /// acted, so it counts as sent and the readback decides; a refusal there

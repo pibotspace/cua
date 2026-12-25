@@ -1305,7 +1305,14 @@ impl Tool for TypeTextTool {
                     {
                         return stale;
                     }
-                    if !delivery.is_foreground() && crate::wayland::is_wayland() {
+                    // A field that declined the text gets no second write: the
+                    // routes below look for a field of their own. A terminal
+                    // still takes it without any field.
+                    if !delivery.is_foreground()
+                        && (crate::wayland::is_wayland()
+                            || crate::atspi::insert_was_declined(&error)
+                                && !is_terminal_process(pid))
+                    {
                         return crate::input::delivery::background_unavailable_error(
                             crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                         );

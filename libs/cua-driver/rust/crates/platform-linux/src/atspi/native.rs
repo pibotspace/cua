@@ -3814,7 +3814,7 @@ async fn write_into_editable_acc(
     // A focus-free EditableText write is the strongest background route. Try it
     // before GrabFocus: WebKitGTK can invalidate the original proxy when focus
     // changes, and writing through that stale object then returns false.
-    if write_through_editable_proxies(&proxies, text, len).await? {
+    if write_through_editable_proxies(acc, &proxies, text, len).await? {
         return Ok(true);
     }
 
@@ -3837,10 +3837,11 @@ async fn write_into_editable_acc(
         dlog!("Target has no Component interface, skipping GrabFocus");
     }
 
-    write_through_editable_proxies(&proxies, text, len).await
+    write_through_editable_proxies(acc, &proxies, text, len).await
 }
 
 async fn write_through_editable_proxies(
+    acc: &AccessibleProxy<'_>,
     proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
     text: &str,
     len: i32,
@@ -3850,28 +3851,125 @@ async fn write_through_editable_proxies(
         .await
         .map_err(|e| anyhow!("EditableText unavailable: {e}"))?;
 
-    let off = match proxies.text().await {
-        Ok(tp) => tp.caret_offset().await.unwrap_or(0),
-        Err(_) => 0,
+    let Ok(tp) = proxies.text().await else {
+        return write_editable_text(&et, 0, text, len).await;
     };
-    write_editable_text(&et, off, text, len).await
+    // A caret that takes too long is no reason to write at the start.
+    let caret = before_write_reserve(tp.caret_offset())
+        .await
+        .ok_or(InsertDeclined)?;
+    let length = before_write_reserve(tp.character_count()).await;
+    let before = InsertPoint {
+        caret: caret.unwrap_or(0),
+        length: length.and_then(|length| length.ok()),
+    };
+    if !write_editable_text(&et, before.caret, text, len).await? {
+        return Ok(false);
+    }
+    // The text is in: whatever happens to the caret, the write succeeded.
+    let budget = CARET_BUDGET.min(remaining_budget());
+    let _ = tokio::time::timeout(budget, put_caret_behind(acc, &tp, before, text)).await;
+    Ok(true)
 }
 
-/// Insert `text` at `offset`, or replace the contents when the toolkit declines
-/// the insert. A `false` answer is the toolkit declining the write. A failed or
-/// unanswered call may still have written, so it ends the attempt with
-/// [`InputMayHaveLanded`] instead of writing the text again through
-/// SetTextContents or after GrabFocus.
+/// Longest wait for moving the caret behind a text that was just written.
+const CARET_BUDGET: Duration = Duration::from_millis(500);
+
+/// A field's caret and length, in the toolkit's own unit.
+#[derive(Clone, Copy)]
+struct InsertPoint {
+    caret: i32,
+    length: Option<i32>,
+}
+
+impl InsertPoint {
+    /// Where the caret belongs after `text` went in here, when the toolkit left
+    /// it in front of the text (GTK) or put it at the end of the field (Qt sets
+    /// a line's whole text anew). `None` when it is elsewhere, or when the field
+    /// did not grow by just this text: then somebody else is at work in it.
+    fn behind(self, now: Self, text: &str) -> Option<i32> {
+        let grown = now.length?.checked_sub(self.length?)?;
+        let size = usize::try_from(grown).ok()?;
+        let just_the_text = size == text.chars().count() || size == text.encode_utf16().count();
+        let left_by_toolkit = now.caret == self.caret || Some(now.caret) == now.length;
+        let behind = self.caret.checked_add(grown)?;
+        (size > 0 && just_the_text && left_by_toolkit && now.caret != behind).then_some(behind)
+    }
+}
+
+/// GTK leaves the caret of a field in front of a text inserted there, Qt at the
+/// end of the field, so the next text would not follow this one. Only for
+/// toolkits where moving the caret does not move the focus.
+async fn put_caret_behind(
+    acc: &AccessibleProxy<'_>,
+    field: &atspi::proxy::text::TextProxy<'_>,
+    before: InsertPoint,
+    text: &str,
+) {
+    if !toolkit_of(acc)
+        .await
+        .is_some_and(|name| takes_whole_text(&name))
+    {
+        return;
+    }
+    let Some(Ok(caret)) = call(field.caret_offset()).await else {
+        return;
+    };
+    let length = call(field.character_count()).await;
+    let now = InsertPoint {
+        caret,
+        length: length.and_then(|length| length.ok()),
+    };
+    if let Some(caret) = before.behind(now, text) {
+        let moved = call(field.set_caret_offset(caret)).await;
+        dlog!("caret behind the inserted text: {moved:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_caret_follows_only_a_text_it_was_left_in_front_of() {
+    let at = |caret, length| InsertPoint {
+        caret,
+        length: Some(length),
+    };
+    // Measured in GTK 4: "old text" got "AB" and the caret stayed.
+    assert_eq!(at(0, 8).behind(at(0, 10), "AB"), Some(2));
+    assert_eq!(at(8, 8).behind(at(8, 10), "AB"), Some(10));
+    // Measured in Qt: it went to the end of the field.
+    assert_eq!(at(0, 8).behind(at(10, 10), "AB"), Some(2));
+    assert_eq!(at(3, 8).behind(at(10, 10), "AB"), Some(5));
+    // It is there already, or the person moved it.
+    assert_eq!(at(8, 8).behind(at(10, 10), "AB"), None);
+    assert_eq!(at(3, 8).behind(at(5, 10), "AB"), None);
+    assert_eq!(at(3, 8).behind(at(7, 10), "AB"), None);
+    // A letter typed meanwhile, a selection replaced, or nothing arrived yet.
+    assert_eq!(at(0, 8).behind(at(0, 11), "AB"), None);
+    assert_eq!(at(0, 8).behind(at(0, 2), "AB"), None);
+    assert_eq!(at(0, 8).behind(at(0, 8), "AB"), None);
+    assert_eq!(at(0, 8).behind(at(0, 8), ""), None);
+    // Characters in GTK, UTF-16 units in Qt.
+    assert_eq!(at(1, 1).behind(at(1, 3), "\u{4f60}\u{1f600}"), Some(3));
+    assert_eq!(at(1, 1).behind(at(1, 4), "\u{4f60}\u{1f600}"), Some(4));
+    let unknown = InsertPoint {
+        caret: 0,
+        length: None,
+    };
+    assert_eq!(unknown.behind(at(0, 2), "AB"), None);
+}
+
+/// Insert `text` at `offset`. A `false` answer is the toolkit declining it:
+/// nothing was written, and the field keeps what it holds. SetTextContents is
+/// no substitute, it would replace that. A failed or unanswered call may still
+/// have written, so it ends the attempt with [`InputMayHaveLanded`] instead of
+/// writing the text again after GrabFocus.
 async fn write_editable_text(
     et: &atspi::proxy::editable_text::EditableTextProxy<'_>,
     offset: i32,
     text: &str,
     len: i32,
 ) -> Result<bool> {
-    if send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await? {
-        return Ok(true);
-    }
-    send_input("EditableText.SetTextContents", et.set_text_contents(text)).await
+    send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await
 }
 
 /// `length` for writing `text`, from the toolkit `lookup` names (polled only
@@ -4006,9 +4104,9 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
                 if write_into_editable_target(refreshed_target, text).await? {
                     Ok(())
                 } else {
-                    Err(anyhow!(
+                    Err(anyhow::Error::new(InsertDeclined).context(format!(
                         "element {idx} is not writable through AT-SPI EditableText"
-                    ))
+                    )))
                 }
             }
         },
@@ -4961,6 +5059,17 @@ impl std::fmt::Display for InputMayHaveLanded {
 }
 impl std::error::Error for InputMayHaveLanded {}
 
+/// The addressed element took no text: its toolkit answered the insert with
+/// "no", or did not say in time where the caret is. Nothing was written.
+#[derive(Debug)]
+pub struct InsertDeclined;
+impl std::fmt::Display for InsertDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the element took no text; nothing was written")
+    }
+}
+impl std::error::Error for InsertDeclined {}
+
 /// Send one AT-SPI request that changes the application, bounded by the
 /// operation deadline. Once the request is polled it may have reached the
 /// application, so an error reply or a missing answer is
@@ -5221,12 +5330,12 @@ mod input_dispatch_tests {
         };
         let take = || std::mem::take(&mut *log.lock().unwrap());
 
-        // Answered writes keep their rungs: an insert, or a declined insert
-        // followed by SetTextContents.
+        // An answered write is one insert. A declined one leaves the field
+        // alone: SetTextContents would replace what it holds.
         assert!(write("typed", Duration::from_secs(3)).unwrap());
         assert_eq!(take(), ["insert:typed"]);
-        assert!(write("declined", Duration::from_secs(3)).unwrap());
-        assert_eq!(take(), ["insert:declined", "set:declined"]);
+        assert!(!write("declined", Duration::from_secs(3)).unwrap());
+        assert_eq!(take(), ["insert:declined"]);
 
         // An insert that raised may have written: the field gets it once.
         let raised = write("raises", Duration::from_secs(3)).unwrap_err();
@@ -5901,7 +6010,7 @@ pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> 
             if write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await? {
                 Ok(())
             } else {
-                Err(anyhow!("EditableText write was rejected"))
+                Err(InsertDeclined.into())
             }
         },
         || Err(anyhow!("type_into_editable (cached element) timed out")),
