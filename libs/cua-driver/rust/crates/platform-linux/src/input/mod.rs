@@ -25,11 +25,14 @@ pub mod foreground;
 pub mod interactive;
 mod mpx_keyboard;
 mod mpx_owner;
+mod person_watch;
 /// One-shot targeted pointer/keyboard delivery with explicit
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
 pub use focus_guard::{FocusGuardReport, FocusSnapshot, SameAppWindow};
+pub(crate) use person_watch::{PersonWatch, StoppedForPerson};
+
 pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
 pub use mpx_keyboard::{
     real_keyboard_input_available, send_popup_keyboard_key, send_popup_keyboard_text,
@@ -4117,6 +4120,20 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
 
 /// [`send_type_text_xtest`] with the `delay_ms` contract in `pacing`.
 pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> {
+    type_text_xtest(text, pacing, None)
+}
+
+/// [`send_type_text_xtest_paced`] into the front window: it stops before the
+/// next character once `watch` has seen the person.
+pub(crate) fn send_type_text_in_front(
+    text: &str,
+    pacing: TypePacing,
+    watch: &PersonWatch,
+) -> Result<()> {
+    type_text_xtest(text, pacing, Some(watch))
+}
+
+fn type_text_xtest(text: &str, pacing: TypePacing, watch: Option<&PersonWatch>) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
     let sent = std::cell::Cell::new(0usize);
     let (conn, _) = connect_x11_for_input()?;
@@ -4135,6 +4152,17 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
         &mapping,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
+            if watch.is_some_and(PersonWatch::person_came) {
+                let stopped = StoppedForPerson {
+                    typed: sent.get(),
+                    requested: text.chars().count(),
+                };
+                return Err(if stopped.typed == 0 {
+                    stopped.into()
+                } else {
+                    keys_in_doubt(stopped.to_string()).context(stopped)
+                });
+            }
             client
                 .borrow()
                 .borrowed

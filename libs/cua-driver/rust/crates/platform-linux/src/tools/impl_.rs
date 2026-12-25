@@ -1486,10 +1486,30 @@ pub(crate) fn with_cleanup_warning(mut result: ToolResult, warning: Option<Strin
     result
 }
 
+/// Text the person interrupted. The characters counted were sent while the
+/// focus was still where it had been, and nothing after them was.
+pub(crate) fn stopped_for_person_result(stopped: &crate::input::StoppedForPerson) -> ToolResult {
+    let (typed, requested) = (stopped.typed, stopped.requested);
+    ToolResult::error(format!(
+        "type_text incomplete: delivered {typed} of {requested} character(s); the person used the \
+         keyboard or mouse, so the rest was not sent. Read the field before typing again."
+    ))
+    .with_structured(json!({
+        "code": "type_text_incomplete",
+        "cause": "person_input",
+        "effect": if typed == 0 { "none" } else { "partial" },
+        "requested_chars": requested,
+        "delivered_chars": typed,
+    }))
+}
+
 /// Map an input-path error to a tool error, attaching the structured
 /// foreground `code` (`foreground_unavailable` / `foreground_timeout`) when the
 /// message carries one so the caller can branch instead of parsing prose.
 pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
+    if let Some(stopped) = e.downcast_ref::<crate::input::StoppedForPerson>() {
+        return stopped_for_person_result(stopped);
+    }
     if e.is::<crate::input::KeysInDoubt>() {
         return keys_in_doubt_result(&e);
     }

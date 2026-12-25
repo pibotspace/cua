@@ -703,6 +703,9 @@ fn no_spare_keycode_result(error: &anyhow::Error) -> ToolResult {
 /// The error of a text whose keys had started: part of it may be there, so
 /// this never says that nothing happened, whatever the error itself is about.
 fn keys_failed_result(error: anyhow::Error) -> ToolResult {
+    if let Some(stopped) = error.downcast_ref::<crate::input::StoppedForPerson>() {
+        return super::impl_::stopped_for_person_result(stopped);
+    }
     let text = format!(
         "{error:#}. Part of the text may be typed. Read the field back (get_window_state) \
          before typing again."
@@ -837,7 +840,8 @@ impl Tool for TypeTextTool {
                     if wayland {
                         wayland_focused_paced(&text, pacing)
                     } else {
-                        crate::input::send_type_text_xtest_paced(&text, pacing)
+                        let watch = crate::input::PersonWatch::start();
+                        crate::input::send_type_text_in_front(&text, pacing, &watch)
                     }
                 },
             )
@@ -1331,9 +1335,12 @@ impl Tool for TypeTextTool {
                 if foreground {
                     crate::interaction::with_x11_foreground(
                         xid,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::pointer().typing(&text_t),
                         crate::interaction::session_policy().typing,
-                        || crate::input::send_type_text_xtest_paced(&text_t, pacing),
+                        || {
+                            let watch = crate::input::PersonWatch::start();
+                            crate::input::send_type_text_in_front(&text_t, pacing, &watch)
+                        },
                     )
                     .map(|(value, _report)| value)?;
                     return Ok(("key_events_fg", None));
@@ -1376,11 +1383,14 @@ impl Tool for TypeTextTool {
                 move || {
                     crate::interaction::with_x11_foreground(
                         xid,
-                        crate::input::ForegroundOptions::keyboard(),
+                        crate::input::ForegroundOptions::keyboard().typing(&text_f),
                         crate::interaction::session_policy().typing,
                         || {
+                            // From before the element gets the focus: a Tab
+                            // right after that counts too.
+                            let watch = crate::input::PersonWatch::start();
                             type_keys_into(pid, element.as_ref(), &text_f, &started, || {
-                                crate::input::send_type_text_xtest_paced(&text_f, pacing)
+                                crate::input::send_type_text_in_front(&text_f, pacing, &watch)
                             })
                         },
                     )
@@ -1388,9 +1398,13 @@ impl Tool for TypeTextTool {
             )
             .await;
             // The window or the element did not take the focus: the element
-            // can still take the text through accessibility.
+            // can still take the text through accessibility. Not when the
+            // person came: the text waits for them, whichever way it goes.
             if let (Some(element), Ok(Err(error))) = (&token, &result) {
-                if !keys_only && no_key_was_sent(&keys_started, error) {
+                if !keys_only
+                    && !error.is::<crate::input::StoppedForPerson>()
+                    && no_key_was_sent(&keys_started, error)
+                {
                     if let Ok(written) = write_to_token(pid, element, &text, delivery).await {
                         return written;
                     }
@@ -1512,9 +1526,12 @@ impl Tool for TypeTextTool {
                     // under the X input focus, so XTest-to-focus lands correctly.
                     crate::interaction::with_x11_foreground(
                         xid,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::pointer().typing(&text_f),
                         crate::interaction::session_policy().typing,
-                        || crate::input::send_type_text_xtest_paced(&text_f, pacing),
+                        || {
+                            let watch = crate::input::PersonWatch::start();
+                            crate::input::send_type_text_in_front(&text_f, pacing, &watch)
+                        },
                     )
                     .map(|(value, _report)| value)
                 },
@@ -1621,9 +1638,12 @@ impl Tool for TypeTextTool {
             if delivery.is_foreground() {
                 crate::interaction::with_x11_foreground(
                     xid,
-                    crate::input::ForegroundOptions::pointer(),
+                    crate::input::ForegroundOptions::pointer().typing(&text),
                     crate::interaction::session_policy().typing,
-                    || crate::input::send_type_text_xtest_paced(&text, pacing),
+                    || {
+                        let watch = crate::input::PersonWatch::start();
+                        crate::input::send_type_text_in_front(&text, pacing, &watch)
+                    },
                 )
                 .map(|(value, _report)| value)?;
                 return Ok(("key_events_fg", None));

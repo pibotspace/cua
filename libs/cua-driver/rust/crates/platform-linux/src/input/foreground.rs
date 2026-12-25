@@ -53,6 +53,10 @@ pub struct ForegroundOptions {
     /// override-redirect popup (a LibreOffice VCL menu) never carries — and
     /// which is gone by the post-check when the click closed it.
     pub target_pid: Option<u32>,
+    /// Whether the body can open or close a window, so that the post-check
+    /// waits for one. Text without a line break or tab does not, and the wait
+    /// is [`WINDOW_CHANGE_DEADLINE`] when nothing changes.
+    pub may_change_windows: bool,
 }
 
 impl ForegroundOptions {
@@ -62,6 +66,7 @@ impl ForegroundOptions {
             settle: Duration::from_millis(800),
             keyboard: false,
             target_pid: None,
+            may_change_windows: true,
         }
     }
 
@@ -72,7 +77,14 @@ impl ForegroundOptions {
             settle: Duration::from_millis(1500),
             keyboard: true,
             target_pid: None,
+            may_change_windows: true,
         }
+    }
+
+    /// For typing `text`; see `may_change_windows`.
+    pub fn typing(mut self, text: &str) -> Self {
+        self.may_change_windows = text.contains(['\n', '\r', '\t']);
+        self
     }
 
     /// Name the process the target window belongs to (see `target_pid`).
@@ -999,6 +1011,7 @@ pub struct Activated {
     target_pid: Option<u32>,
     outcome: ConfirmOutcome,
     windows_before: Vec<WindowEntry>,
+    may_change_windows: bool,
 }
 
 /// Activate `xid` and read back that it holds the active window + input
@@ -1056,6 +1069,7 @@ pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
         target_pid,
         outcome,
         windows_before: pid_window_set(target_pid),
+        may_change_windows: opts.may_change_windows,
     })
 }
 
@@ -1069,13 +1083,17 @@ impl Activated {
             target_pid,
             outcome,
             windows_before,
+            may_change_windows,
         } = self;
         // The post-check is what the tool reports as evidence for both keyboard
         // and pointer bodies: a real click that opened a menu or a dialog moves
         // the window set / focus within the target's process, and one that
         // landed elsewhere moves focus out of it. The window set is polled
         // rather than read after a fixed settle: it returns on the first change.
-        let bounds = window_change_bounds();
+        let mut bounds = window_change_bounds();
+        if !may_change_windows {
+            bounds.timeout = Duration::ZERO;
+        }
         let observed = operation_deadline(bounds.timeout);
         let (windows_after, window_change) = run_with_deadline(
             operation_deadline(
@@ -1176,6 +1194,19 @@ mod tests {
         });
         assert!(result.is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_text_that_can_press_a_button_waits_for_a_window() {
+        let waits = |text| {
+            ForegroundOptions::keyboard()
+                .typing(text)
+                .may_change_windows
+        };
+        assert!(!waits("one line of text") && !waits(""));
+        assert!(waits("sent\n") && waits("a\tb") && waits("a\rb"));
+        assert!(ForegroundOptions::keyboard().may_change_windows);
+        assert!(ForegroundOptions::pointer().may_change_windows);
     }
 
     #[test]
