@@ -214,6 +214,7 @@ impl Tool for SetValueTool {
                                 1,
                             )?;
                             std::thread::sleep(std::time::Duration::from_millis(80));
+                            crate::atspi::require_click_focus(pid, &target)?;
                             crate::input::send_key_xtest("a", &["ctrl"])?;
                             crate::input::send_type_text_xtest(&value_for_keys)?;
                             crate::input::send_key_xtest("Tab", &[])
@@ -224,6 +225,7 @@ impl Tool for SetValueTool {
                 let (_, guard) = crate::input::focus_guard::guarded(Some(pid), || {
                     x11_pixel_click_no_focus_steal(&cursor_id, win, lx as i32, ly as i32, 1, 1)?;
                     std::thread::sleep(std::time::Duration::from_millis(80));
+                    crate::atspi::require_click_focus(pid, &target)?;
                     background_virtual_key(&cursor_id, pid, win, "a", &["ctrl"])?;
                     background_virtual_text(
                         &cursor_id,
@@ -274,9 +276,48 @@ impl Tool for SetValueTool {
                 let readback = read_back(token).await;
                 pick_sent_result(idx, &value, path, readback, &error)
             }
+            Ok(Err(error)) if error.is::<crate::atspi::native::ClickMissedFocus>() => {
+                click_missed_focus_result(idx, foreground_route, &error)
+            }
             Ok(Err(error)) => input_error_result(error),
             Err(error) => ToolResult::error(format!("Task error: {error}")),
         }
+    }
+}
+
+/// The click went out and the text did not. A window behind may not show who
+/// has its focus, so the foreground is offered from there.
+fn click_missed_focus_result(idx: usize, foreground: bool, error: &anyhow::Error) -> ToolResult {
+    let detail = error.to_string();
+    let mut structured = json!({
+        "code": "delivery_failed",
+        "detail": detail,
+        "effect": "unverifiable",
+        "dispatched": true,
+    });
+    let mut next = "Read the window (get_window_state) before going on.".to_owned();
+    if !foreground {
+        next.push_str(" Then repeat set_value with delivery_mode:\"foreground\".");
+        structured["escalation"] =
+            json!({ "recommended": "foreground", "reason": "a window in front shows its focus" });
+    }
+    ToolResult::error(format!("set_value: element [{idx}]: {detail}. {next}"))
+        .with_structured(structured)
+}
+
+#[cfg(test)]
+#[test]
+fn a_click_that_missed_never_reads_as_nothing_sent() {
+    let error = anyhow::Error::from(crate::atspi::native::ClickMissedFocus);
+    for foreground in [false, true] {
+        let result = click_missed_focus_result(3, foreground, &error);
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["effect"], "unverifiable");
+        assert_eq!(structured["dispatched"], true);
+        assert_eq!(structured.get("escalation").is_some(), !foreground);
+        let detail = structured["detail"].as_str().unwrap();
+        assert!(detail.contains("no key was sent") && detail.contains("may have landed"));
     }
 }
 

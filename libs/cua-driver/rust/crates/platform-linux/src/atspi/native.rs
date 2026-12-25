@@ -27,6 +27,7 @@ use atspi_connection::AccessibilityConnection;
 
 use super::{AtspiIdentity, AtspiNode};
 
+mod gtk4;
 pub mod hit;
 pub(crate) mod hit_test;
 
@@ -4085,6 +4086,11 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
                         if let Some(Ok((x, y, w, h))) =
                             call(comp.get_extents(CoordType::Screen)).await
                         {
+                            // GTK 4 answers (0, 0) for every element.
+                            if (x, y) == (0, 0) {
+                                dlog!("GTK3 fallback: the entry does not say where it is");
+                                return Ok(false);
+                            }
                             // Click the center of the entry to establish widget focus (not window focus).
                             let cx = x + (w.max(0) / 2);
                             let cy = y + (h.max(0) / 2);
@@ -5475,11 +5481,20 @@ pub fn element_bounds_ref(
         .then(x11_display_size)
         .flatten();
     let origin_attested = native_wayland_origin_attested(pid, xid);
+    let gtk4 = gtk4::gtk4_window(pid, xid);
+    let window_origin = x11_origin_of(pid, xid);
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
             let (acc, _) = live_accessible(conn, object_ref).await?;
+            if let Some(window) = &gtk4 {
+                if let Some(bounds) =
+                    gtk4::gtk4_element_bounds(conn, window, pid, &raw_ref(object_ref)).await?
+                {
+                    return Ok(bounds);
+                }
+            }
             let proxies = match call(acc.proxies()).await {
                 Some(Ok(proxies)) => proxies,
                 Some(Err(e)) => return Err(anyhow!("interface proxies unavailable: {e}")),
@@ -5503,6 +5518,9 @@ pub fn element_bounds_ref(
                 Some(Err(e)) => return Err(anyhow!("getExtents failed: {e}")),
                 None => return Err(anyhow!("getExtents did not answer in time")),
             };
+            if coord == CoordType::Screen && gtk4::corner_is_impossible(extents, window_origin) {
+                return Err(anyhow!("cached element reports no on-screen extents"));
+            }
             project_screen_extents(extents, offset.unwrap_or((0, 0)), None)
                 .ok_or_else(|| anyhow!("cached element reports no on-screen extents"))
         },
@@ -5590,6 +5608,68 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
             grab_and_confirm_focus(&acc, &component).await
         },
         || Err(anyhow!("focus_element (cached element) timed out")),
+    )
+}
+
+/// A click was sent to focus an element and the element does not show the
+/// focus. No key followed.
+#[derive(Debug)]
+pub struct ClickMissedFocus;
+
+impl std::fmt::Display for ClickMissedFocus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the element did not show the keyboard focus after the click, so no key was sent; \
+             the click may have landed on something else",
+        )
+    }
+}
+
+impl std::error::Error for ClickMissedFocus {}
+
+/// After a click that is to focus an element of a GTK 4 window: an error unless
+/// the element, or one inside it, shows the focus. GTK 4 leaves the padding of
+/// some containers out of its places, so the click may have hit a neighbour,
+/// and keys would go there. `Ok` for every other toolkit, as before.
+pub fn require_gtk4_click_focus(pid: u32, object_ref: Option<&ObjectRef>) -> Result<()> {
+    if !gtk4::has_gtk4(pid) {
+        return Ok(());
+    }
+    let missed = || Err(ClickMissedFocus.into());
+    let Some(object_ref) = object_ref else {
+        return missed();
+    };
+    bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let Ok(conn) = shared_connection().await else {
+                return missed();
+            };
+            let node = raw_ref(object_ref);
+            let Ok(acc) = accessible_for(conn, &node).await else {
+                return missed();
+            };
+            if toolkit_of(&acc)
+                .await
+                .is_some_and(|name| !gtk4::is_gtk(&name))
+            {
+                return Ok(());
+            }
+            for _ in 0..12 {
+                if matches!(call(acc.get_state()).await, Some(Ok(state)) if state.contains(State::Focused))
+                {
+                    return Ok(());
+                }
+                if let Some((_, holder)) = focused_accessible_via_events(conn, pid).await {
+                    if hit_test::is_ancestor_of(conn, &node, &raw_ref(&holder)).await {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            missed()
+        },
+        missed,
     )
 }
 
@@ -6040,6 +6120,7 @@ pub fn perform_action_at_point_in(
     win_y: i32,
     skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
+    let gtk4 = gtk4_window_and_point(pid, xid, (win_x, win_y));
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
@@ -6054,7 +6135,23 @@ pub fn perform_action_at_point_in(
                     .collect(),
                 _ => Vec::new(),
             };
-            let scoped = if xid == 0 {
+            let placed = match &gtk4 {
+                Some((window, point)) => {
+                    let tops = seeds.iter().cloned().enumerate();
+                    match gtk4::gtk4_places(conn, window, &app, tops).await {
+                        gtk4::Gtk4Places::AsReported => None,
+                        gtk4::Gtk4Places::In(ordinal, space) => {
+                            Some((ordinal, space.to_window(*point)))
+                        }
+                        // Leave the point to the caller's real pointer.
+                        gtk4::Gtk4Places::Unknown => return Ok(None),
+                    }
+                }
+                None => None,
+            };
+            let scoped = if let Some((ordinal, _)) = placed {
+                Some(ordinal)
+            } else if xid == 0 {
                 None
             } else {
                 resolve_window_frame(conn, pid, xid, &seeds).await
@@ -6065,6 +6162,7 @@ pub fn perform_action_at_point_in(
             // so a client-local point hit-tests one or two rows too high.
             // Re-base the point on the frame's own screen origin.
             let (hit_x, hit_y) = match scoped {
+                _ if placed.is_some() => placed.map(|(_, point)| point).unwrap_or_default(),
                 Some(ordinal) => {
                     let frame_origin = decoration_frame_origin(conn, &app, &seeds[ordinal]).await;
                     let client_origin = x11_window_origin(xid);
@@ -6095,6 +6193,18 @@ pub fn perform_action_at_point_in(
         },
         || Ok(None),
     )
+}
+
+/// The GTK 4 window of a click at a window-local point, with that point on
+/// the screen. `None` for every other toolkit. Blocking.
+fn gtk4_window_and_point(
+    pid: u32,
+    xid: u64,
+    (x, y): (i32, i32),
+) -> Option<(gtk4::Gtk4Window, (i32, i32))> {
+    let window = gtk4::gtk4_window(pid, xid)?;
+    let (origin_x, origin_y) = x11_origin_of(pid, xid)?;
+    Some((window, (origin_x + x, origin_y + y)))
 }
 
 /// The frame origin to re-base an at-point query on: the top-level's screen
@@ -7070,10 +7180,12 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
 /// point (the caller then falls back to the synthetic X11 path).
 pub fn perform_action_at_point(
     pid: u32,
+    xid: u64,
     win_x: i32,
     win_y: i32,
     skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
+    let gtk4 = gtk4_window_and_point(pid, xid, (win_x, win_y));
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
@@ -7081,6 +7193,19 @@ pub fn perform_action_at_point(
             let visited = match collect_visited(conn, pid).await? {
                 Some(v) => v,
                 None => return Ok(None),
+            };
+            let (only, (win_x, win_y)) = match &gtk4 {
+                Some((window, point)) => {
+                    match gtk4_places_of_visited(&visited, pid, window).await {
+                        gtk4::Gtk4Places::AsReported => (None, (win_x, win_y)),
+                        gtk4::Gtk4Places::In(ordinal, space) => {
+                            (Some(ordinal), space.to_window(*point))
+                        }
+                        // Leave the point to the caller's real pointer.
+                        gtk4::Gtk4Places::Unknown => return Ok(None),
+                    }
+                }
+                None => (None, (win_x, win_y)),
             };
             let web_document_origin = web_document_origin_for_visited(&visited, pid, 0, None)
                 .await
@@ -7096,6 +7221,7 @@ pub fn perform_action_at_point(
             for (i, v) in visited.iter().enumerate() {
                 if v.actions.is_empty()
                     || !v.has_component
+                    || only.is_some_and(|ordinal| ordinal != v.frame_ordinal)
                     || v.enabled == Some(false)
                     || is_container_role(&v.role)
                     || is_web_document_role(&v.role)
@@ -7963,6 +8089,8 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
     let display = (!crate::wayland::is_wayland())
         .then(x11_display_size)
         .flatten();
+    let gtk4 = gtk4::gtk4_window(pid, xid);
+    let window_origin = x11_origin_of(pid, xid);
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
@@ -7984,6 +8112,19 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
             gnome_window_bound_element_async(pid, xid, target.frame_ordinal, scoped_frame).await?;
             if !target.has_component {
                 return Err(anyhow!("element {idx} exposes no Component interface"));
+            }
+            if let Some(window) = &gtk4 {
+                if let Some(bounds) =
+                    gtk4::gtk4_element_bounds(conn, window, pid, &raw_ref(&target.object_ref))
+                        .await?
+                {
+                    return walk_bounds_usable(Some(bounds), display).ok_or_else(|| {
+                        anyhow!(
+                            "element {idx} ({}) reports no usable on-screen extents",
+                            target.role
+                        )
+                    });
+                }
             }
             let comp = target
                 .acc
@@ -8024,7 +8165,10 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
                         .get_extents(CoordType::Screen)
                         .await
                         .map_err(|e| anyhow!("getExtents failed: {e}"))?;
-                    walk_bounds_usable(project_screen_extents(raw, (0, 0), None), display)
+                    let bounds = (!gtk4::corner_is_impossible(raw, window_origin))
+                        .then(|| project_screen_extents(raw, (0, 0), None))
+                        .flatten();
+                    walk_bounds_usable(bounds, display)
                         .ok_or_else(|| {
                             anyhow!(
                                 "element {idx} ({}) reports no usable on-screen extents                                  (raw screen extents {raw:?})",
@@ -8159,6 +8303,20 @@ pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
 }
 
+/// [`x11_window_origin`], where `xid == 0` stands for the first window of
+/// `pid`. `None` on Wayland.
+fn x11_origin_of(pid: u32, xid: u64) -> Option<(i32, i32)> {
+    if crate::wayland::is_wayland() {
+        return None;
+    }
+    let xid = if xid != 0 {
+        xid
+    } else {
+        crate::x11::list_windows(Some(pid)).first()?.xid
+    };
+    x11_window_origin(xid)
+}
+
 pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
@@ -8212,6 +8370,11 @@ fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
 /// server-side-decorated windows that don't set the property — which is also
 /// how we tell GTK4-CSD apart from everyone else.
 fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
+    gtk_shadow(xid).map(|[left, _, top, _]| (left, top))
+}
+
+/// All four sides of [`gtk_frame_extents`]: left, right, top, bottom.
+fn gtk_shadow(xid: u64) -> Option<[i32; 4]> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
 
@@ -8236,15 +8399,16 @@ fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
 }
 
 /// Parse a `_GTK_FRAME_EXTENTS` `CARDINAL[4]` (`[left, right, top, bottom]`) into
-/// the `(left, top)` shadow inset. `None` when fewer than 4 values (property
-/// absent or malformed). Split out from [`gtk_frame_extents`] so the index
-/// mapping (left = `[0]`, top = `[2]`, *not* `[1]`/`[3]`) is unit-tested without
-/// an X server.
-fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
-    if vals.len() < 4 {
-        return None;
+/// the shadow's sides, in that order. `None` when fewer than 4 values (property
+/// absent or malformed). Split out from [`gtk_shadow`] so it is unit-tested
+/// without an X server.
+fn parse_gtk_frame_extents(vals: &[u32]) -> Option<[i32; 4]> {
+    match vals {
+        &[left, right, top, bottom, ..] => {
+            Some([left as i32, right as i32, top as i32, bottom as i32])
+        }
+        _ => None,
     }
-    Some((vals[0] as i32, vals[2] as i32))
 }
 
 /// Additive screen-coordinate offset that turns an element's
@@ -8870,6 +9034,31 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
     )
 }
 
+/// How the elements of a walk are placed in a GTK 4 window: each top-level is
+/// asked through the first node the walk has of it.
+async fn gtk4_places_of_visited(
+    visited: &[Visited<'_>],
+    pid: u32,
+    window: &gtk4::Gtk4Window,
+) -> gtk4::Gtk4Places {
+    let mut tops: Vec<(usize, RawObjectRef)> = Vec::new();
+    for node in visited {
+        if tops
+            .iter()
+            .all(|(ordinal, _)| *ordinal != node.frame_ordinal)
+        {
+            tops.push((node.frame_ordinal, raw_ref(&node.object_ref)));
+        }
+    }
+    let Ok(conn) = shared_connection().await else {
+        return gtk4::Gtk4Places::Unknown;
+    };
+    match app_for_pid(conn, pid).await {
+        Ok(Some(app)) => gtk4::gtk4_places(conn, window, &app, tops).await,
+        _ => gtk4::Gtk4Places::Unknown,
+    }
+}
+
 /// Screen-coordinate bounds for the exact visited sequence rendered into the
 /// current snapshot. Nodes without a usable Component interface, or whose
 /// extents query fails/times out, are omitted rather than borrowing another
@@ -8929,6 +9118,23 @@ async fn element_bounds_for_visited(
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
         return (Vec::new(), true);
     }
+    let gtk4 = match bounded_blocking(move || gtk4::gtk4_window(pid, xid)).await {
+        Some(None) => None,
+        Some(Some(window)) => match gtk4_places_of_visited(visited, pid, &window).await {
+            gtk4::Gtk4Places::AsReported => None,
+            gtk4::Gtk4Places::In(ordinal, space)
+                if scoped_frame.is_none_or(|scope| scope == ordinal) =>
+            {
+                Some((ordinal, space))
+            }
+            places => {
+                dlog!("element bounds: window {xid} is {places:?}, scope {scoped_frame:?}; publishing no frames");
+                return (Vec::new(), true);
+            }
+        },
+        // Unanswered: it may be a window whose answers mean nothing.
+        None => return (Vec::new(), true),
+    };
     let coord = if offset.is_some() {
         CoordType::Window
     } else {
@@ -9073,12 +9279,24 @@ async fn element_bounds_for_visited(
     let origin_attested = bounded_blocking(move || native_wayland_origin_attested(pid, xid))
         .await
         .unwrap_or(false);
-    let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
+    let window_origin = if offset.is_none() && screen_rebase.is_none() {
+        bounded_blocking(move || x11_origin_of(pid, xid))
+            .await
+            .flatten()
+    } else {
+        None
+    };
+    let scope = gtk4.map(|(ordinal, _)| ordinal).or(scoped_frame);
+    let queries = scoped_component_nodes(&action_nodes, scope, |node| {
         (node.frame_ordinal, node.has_component)
     })
     .map(|(idx, node)| async move {
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
+        if let Some((_, space)) = gtk4 {
+            let raw = call(comp.get_extents(CoordType::Window)).await?.ok()?;
+            return space.to_screen(raw).map(|bounds| (idx, bounds));
+        }
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
@@ -9095,12 +9313,32 @@ async fn element_bounds_for_visited(
             } else {
                 None
             };
+            if gtk4::corner_is_impossible((x, y, w, h), window_origin) {
+                return None;
+            }
             return project_screen_extents((x, y, w, h), (offset_x, offset_y), document_origin)
                 .map(|bounds| (idx, bounds));
         }
         None
     });
-    let collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
+    let mut collected = crate::snapshot_queries::collect_indexed(queries, deadline).await;
+    if gtk4.is_none() && offset.is_none() && !crate::wayland::is_wayland() {
+        let positions: Vec<usize> = visited
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| is_indexable(node))
+            .map(|(position, _)| position)
+            .collect();
+        let mut placed: Vec<_> = collected
+            .iter()
+            .map(|&(idx, (x, y, _, _))| (positions[idx], x, y))
+            .collect();
+        placed.sort_unstable();
+        if gtk4::all_in_one_corner(&placed, (offset_x, offset_y), |at| visited[at].depth) {
+            dlog!("element bounds: every element answers with one corner; publishing no frames");
+            collected.clear();
+        }
+    }
     let complete = tokio::time::Instant::now() < deadline;
     if !complete {
         dlog!(
@@ -10083,11 +10321,17 @@ mod coord_tests {
     #[test]
     fn frame_extents_maps_left_and_top_not_right_or_bottom() {
         // _GTK_FRAME_EXTENTS = [left, right, top, bottom]; we need (left, top).
-        assert_eq!(parse_gtk_frame_extents(&[61, 61, 55, 67]), Some((61, 55)));
+        assert_eq!(
+            parse_gtk_frame_extents(&[61, 61, 55, 67]),
+            Some([61, 61, 55, 67])
+        );
         // Asymmetric values prove we don't accidentally read right([1])/bottom([3]).
-        assert_eq!(parse_gtk_frame_extents(&[10, 20, 30, 40]), Some((10, 30)));
+        assert_eq!(
+            parse_gtk_frame_extents(&[10, 20, 30, 40]),
+            Some([10, 20, 30, 40])
+        );
         // Maximized GTK4 window: zero inset, but property present.
-        assert_eq!(parse_gtk_frame_extents(&[0, 0, 0, 0]), Some((0, 0)));
+        assert_eq!(parse_gtk_frame_extents(&[0, 0, 0, 0]), Some([0; 4]));
     }
 
     #[test]

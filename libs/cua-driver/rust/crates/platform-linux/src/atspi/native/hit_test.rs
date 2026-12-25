@@ -224,6 +224,7 @@ pub fn point_ownership(
     };
     // Read on this blocking thread. The async hit-test below only consumes it.
     let gtk_inset = gtk_frame_extents(xid);
+    let gtk4 = gtk4::gtk4_window(pid, xid);
     let display = x11_display_size();
     let observed_raw = raw_ref(observed);
     let result: Result<PointOwnership> = bounded_for(
@@ -240,7 +241,25 @@ pub fn point_ownership(
                     .collect(),
                 _ => return Ok(PointOwnership::Unknown),
             };
-            let scoped = resolve_window_frame(conn, pid, xid, &seeds).await;
+            // In GTK 4 "owned" says nothing about a container's padding: the
+            // toolkit's answer leaves it out exactly as its extents do.
+            let placed = match &gtk4 {
+                Some(window) => {
+                    let tops = seeds.iter().cloned().enumerate();
+                    match gtk4::gtk4_places(conn, window, &app, tops).await {
+                        gtk4::Gtk4Places::AsReported => None,
+                        gtk4::Gtk4Places::In(ordinal, space) => {
+                            Some((ordinal, space.to_window((sx, sy))))
+                        }
+                        gtk4::Gtk4Places::Unknown => return Ok(PointOwnership::Unknown),
+                    }
+                }
+                None => None,
+            };
+            let scoped = match placed {
+                Some((ordinal, _)) => Some(ordinal),
+                None => resolve_window_frame(conn, pid, xid, &seeds).await,
+            };
             // GTK is not a frame-coordinate toolkit, so the VCL rebase below is
             // a no-op there and the CSD inverse above it does not disturb VCL
             // (LibreOffice has no `_GTK_FRAME_EXTENTS`).
@@ -249,6 +268,7 @@ pub fn point_ownership(
             let (win_x, win_y) =
                 window_coords_for_hit((sx, sy), client_origin, gtk_inset, collapsed);
             let (hit_x, hit_y) = match scoped {
+                _ if placed.is_some() => placed.map(|(_, point)| point).unwrap_or_default(),
                 Some(ordinal) => {
                     let frame_origin = decoration_frame_origin(conn, &app, &seeds[ordinal]).await;
                     at_point_toolkit_coords((win_x, win_y), Some(client_origin), frame_origin)
@@ -315,7 +335,7 @@ pub fn point_ownership(
 }
 
 /// Whether `ancestor` is on `node`'s parent chain (bounded).
-async fn is_ancestor_of(
+pub(super) async fn is_ancestor_of(
     conn: &AccessibilityConnection,
     ancestor: &RawObjectRef,
     node: &RawObjectRef,

@@ -577,7 +577,7 @@ pub fn perform_action_at_point_in(
     }
     walk_unless_fired(
         native::perform_action_at_point_in(pid, xid, win_x, win_y, skip_focus_roles),
-        || native::perform_action_at_point(pid, win_x, win_y, skip_focus_roles),
+        || native::perform_action_at_point(pid, xid, win_x, win_y, skip_focus_roles),
     )
 }
 
@@ -801,6 +801,11 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
     token.act(native::focus_element_ref, |idx| {
         native::focus_element(pid, idx)
     })
+}
+
+/// See [`native::require_gtk4_click_focus`].
+pub fn require_click_focus(pid: u32, token: &TokenElement) -> Result<()> {
+    native::require_gtk4_click_focus(pid, token.object().ok())
 }
 
 /// The addressed element does not show the keyboard focus, so nothing was sent.
