@@ -378,7 +378,7 @@ fn shows_new_text(before: &Contents, after: &Contents, text: &str, selected: Sel
     })
 }
 
-/// The error when all of `sent` went out and the element was still taking it in
+/// The error when all of `sent` went out and the element did not show all of it
 /// when the time was up. No refusal, and no success a caller may build on.
 fn text_still_arriving_result(sent: ToolResult) -> ToolResult {
     let mut structured = sent.structured_content.unwrap_or_else(|| json!({}));
@@ -386,8 +386,9 @@ fn text_still_arriving_result(sent: ToolResult) -> ToolResult {
     structured["verified"] = json!(false);
     structured["effect"] = json!("unverifiable");
     ToolResult::error(
-        "type_text: all of the text was sent and is still coming in. Do not send it again: wait, \
-         then read the field.",
+        "type_text: all of the text was sent, but the element does not show all of it yet. It may \
+         still be coming in, or the element takes only a part. Do not send it again: wait, then \
+         read the field.",
     )
     .with_structured(structured)
 }
@@ -440,7 +441,8 @@ fn type_keys_into(
     keys_started.store(true, std::sync::atomic::Ordering::SeqCst);
     type_keys()?;
     let after = token.map_or_else(Default::default, |token| {
-        crate::atspi::contents_after_write(token, before.as_ref(), text, person_came)
+        let replaces = selected == Selected::Replaced;
+        crate::atspi::contents_after_keys(token, before.as_ref(), text, replaces, person_came)
     });
     Ok(WriteSeen {
         before,

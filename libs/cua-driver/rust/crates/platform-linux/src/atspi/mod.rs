@@ -996,6 +996,8 @@ struct Patience {
     settle: std::time::Duration,
     quiet: std::time::Duration,
     limit: std::time::Duration,
+    /// What the length says about the end, where it says something.
+    growth: Option<Growth>,
 }
 
 impl Patience {
@@ -1009,7 +1011,66 @@ impl Patience {
                 LONG_WRITE_QUIET
             },
             limit: WRITE_LIMIT.min(WRITE_SETTLE + WRITE_PER_CHARACTER.saturating_mul(more)),
+            growth: None,
         }
+    }
+}
+
+/// Stands in an element's text for a child element, whose own text it hides.
+const EMBEDDED_OBJECT: char = '\u{fffc}';
+
+/// How long a text field gets when text is typed into it by keys. Until it is
+/// that long, a pause is not the end: Firefox shows the first letters of typed
+/// text and then nothing until its page took them all.
+struct Growth {
+    least: usize,
+    /// The length before. `None` when a selection was typed over, as how much
+    /// of the old text it held is not known here.
+    from: Option<usize>,
+}
+
+impl Growth {
+    /// `None` for a short text and where the length says nothing: an editor
+    /// that keeps its paragraphs in child elements, a terminal.
+    fn of(
+        role: &str,
+        before: Option<&native::Contents>,
+        text: &str,
+        replaces: bool,
+    ) -> Option<Self> {
+        let (held, length) = before?.text.as_ref()?;
+        if text.chars().count() <= SHORT_WRITE
+            || !is_text_field_role(role)
+            || held.contains(EMBEDDED_OBJECT)
+        {
+            return None;
+        }
+        // A field may drop line breaks, and Tab may leave it. It may also make
+        // two hyphens one dash, so a tenth of the text may be missing.
+        let typed = text.chars().filter(|c| !c.is_control()).count();
+        let from = usize::try_from(*length).ok().filter(|_| !replaces);
+        Some(Self {
+            least: from.unwrap_or(0) + typed * 9 / 10,
+            from,
+        })
+    }
+
+    /// Whether text is still missing in `now`. `filled` when the element held
+    /// some of the new text before. A field that got shorter sent its text off
+    /// and is through with it; one that puts lines into child elements stays
+    /// short.
+    fn is_short(&self, now: &native::Contents, filled: bool) -> bool {
+        let Some((held, length)) = &now.text else {
+            return false;
+        };
+        let Ok(length) = usize::try_from(*length) else {
+            return false;
+        };
+        let emptied = match self.from {
+            Some(from) => length < from,
+            None => filled && length == 0,
+        };
+        length < self.least && !emptied && !held.contains(EMBEDDED_OBJECT)
     }
 }
 
@@ -1018,7 +1079,8 @@ impl Patience {
 pub struct AfterWrite {
     /// `None` when it cannot be read, or the look ended early.
     pub contents: Option<native::Contents>,
-    /// The time ran out while the contents still changed.
+    /// The time ran out while the contents still changed, or were still
+    /// shorter than they had to become.
     pub still_arriving: bool,
 }
 
@@ -1032,19 +1094,42 @@ pub fn contents_after_write(
     text: &str,
     stopped: impl Fn() -> bool,
 ) -> AfterWrite {
+    let patience = Patience::for_text(text.chars().count());
+    contents_in_time(token, before, text, patience, stopped)
+}
+
+/// [`contents_after_write`] for text sent as keys, which the app may still be
+/// working through. `replaces` when they went over a selection.
+pub fn contents_after_keys(
+    token: &TokenElement,
+    before: Option<&native::Contents>,
+    text: &str,
+    replaces: bool,
+    stopped: impl Fn() -> bool,
+) -> AfterWrite {
+    let patience = Patience {
+        growth: Growth::of(&token.observed.role, before, text, replaces),
+        ..Patience::for_text(text.chars().count())
+    };
+    contents_in_time(token, before, text, patience, stopped)
+}
+
+fn contents_in_time(
+    token: &TokenElement,
+    before: Option<&native::Contents>,
+    text: &str,
+    patience: Patience,
+    stopped: impl Fn() -> bool,
+) -> AfterWrite {
     let characters = text.chars().count();
     let arrived = |now: &native::Contents| {
         now.agrees(text)
             || times_held(Some(now), text) > times_held(before, text)
             || grew_by(before, now, characters)
     };
-    settled_contents(
-        before,
-        Patience::for_text(characters),
-        arrived,
-        stopped,
-        || read_contents_token(token),
-    )
+    settled_contents(before, patience, arrived, stopped, || {
+        read_contents_token(token)
+    })
 }
 
 /// The same text may have been there before.
@@ -1075,17 +1160,31 @@ fn settled_contents(
     let start = std::time::Instant::now();
     let mut last = None;
     let mut last_change = start;
+    let mut ever_changed = false;
+    let mut filled = false;
     loop {
         let now = read();
         if now != last {
             last_change = std::time::Instant::now();
         }
         let changed = now.as_ref() != before;
-        let quiet = last_change.elapsed() >= patience.quiet;
+        ever_changed |= changed;
+        filled |= changed
+            && now
+                .as_ref()
+                .is_some_and(|now| now.text.as_ref().is_some_and(|(_, length)| *length > 0));
+        // Back to the old contents, as after a message was sent, is the end too.
+        let short = (changed || !ever_changed)
+            && patience
+                .growth
+                .as_ref()
+                .zip(now.as_ref())
+                .is_some_and(|(growth, now)| growth.is_short(now, filled));
+        let quiet = !short && last_change.elapsed() >= patience.quiet;
         let waited = start.elapsed();
         if before.is_none()
             || changed && (quiet || now.as_ref().is_some_and(&arrived))
-            || !changed && waited >= patience.settle
+            || !changed && !short && waited >= patience.settle
             || waited >= patience.limit
         {
             return AfterWrite {
@@ -1184,6 +1283,87 @@ fn a_text_that_still_grows_is_waited_for_up_to_a_limit_or_until_the_person_comes
     let long = Patience::for_text(3000);
     let seen = settled_contents(before.as_ref(), long, whole, || true, growing(1, 3000));
     assert_eq!(seen, AfterWrite::default());
+    // Firefox: a few letters, a long pause, then all of it.
+    let whole = |now: &native::Contents| grew_by(before.as_ref(), now, 3000);
+    let in_bursts = |pause: usize| {
+        let mut reads = 0;
+        move || {
+            reads += 1;
+            of(if reads < pause { 4 } else { 3000 })
+        }
+    };
+    let typed_over = |from: Option<usize>| Patience {
+        growth: Some(Growth {
+            least: from.unwrap_or(0) + 2700,
+            from,
+        }),
+        ..Patience::for_text(3000)
+    };
+    let typed = || typed_over(Some(0));
+    let pause = 2 * (LONG_WRITE_QUIET.as_millis() / 40) as usize;
+    let seen = settled_contents(before.as_ref(), typed(), whole, nobody, in_bursts(pause));
+    assert_eq!((seen.contents, seen.still_arriving), (of(3000), false));
+    // It never gets there in time: that is said, not taken for the end.
+    let soon = Patience {
+        limit: LONG_WRITE_QUIET + WRITE_QUIET,
+        ..typed()
+    };
+    let seen = settled_contents(before.as_ref(), soon, whole, nobody, in_bursts(usize::MAX));
+    assert_eq!((seen.contents, seen.still_arriving), (of(4), true));
+    // A field that sent its text off is not waited for: an empty one, one with
+    // a draft in it, one whose selected text was typed over.
+    for (old, patience) in [
+        (0, typed_over(Some(0))),
+        (3, typed_over(Some(3))),
+        (3, typed_over(None)),
+    ] {
+        let start = std::time::Instant::now();
+        let mut reads = 0;
+        let seen = settled_contents(
+            of(old).as_ref(),
+            patience,
+            |_| false,
+            nobody,
+            || {
+                reads += 1;
+                of(match reads {
+                    1 => old,
+                    2 => old + 4,
+                    _ => 0,
+                })
+            },
+        );
+        assert_eq!((seen.contents, seen.still_arriving), (of(0), false));
+        assert!(start.elapsed() < 3 * WRITE_SETTLE, "{old}");
+    }
+    // Typing over a selection empties the field before the first letter.
+    let mut reads = 0;
+    let all = |now: &native::Contents| Some(now) == of(3000).as_ref();
+    let seen = settled_contents(of(3).as_ref(), typed_over(None), all, nobody, || {
+        reads += 1;
+        of(if reads < pause { 0 } else { 3000 })
+    });
+    assert_eq!((seen.contents, seen.still_arriving), (of(3000), false));
+    // Where the length says something, and how much.
+    let holding = |held: &str| native::Contents {
+        text: Some((held.to_owned(), held.chars().count() as i32)),
+        ..Default::default()
+    };
+    let long = "a".repeat(200) + "\n";
+    let growth = |role, held: &str, text: &str, replaces| {
+        Growth::of(role, Some(&holding(held)), text, replaces)
+    };
+    let least = |replaces| growth("entry", "old", &long, replaces).unwrap().least;
+    assert_eq!((least(false), least(true)), (183, 180));
+    assert!(growth("entry", "old", "short", false).is_none());
+    assert!(growth("terminal", "old", &long, false).is_none());
+    assert!(growth("entry", "\u{fffc}\u{fffc}", &long, false).is_none());
+    let empty = growth("entry", "", &long, false).unwrap();
+    assert!(empty.is_short(&holding("aaaa"), true));
+    // Hyphens became dashes: a few letters are gone for good.
+    assert!(!empty.is_short(&holding(&"a".repeat(190)), true));
+    // The page put the further lines into child elements.
+    assert!(!empty.is_short(&holding("aaaa\u{fffc}\u{fffc}"), true));
     // Text that was there before is not the new one.
     assert_eq!(times_held(of(3).as_ref(), "aaa"), 1);
     assert_eq!(times_held(of(4).as_ref(), "aaa"), 1);
