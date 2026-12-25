@@ -1007,6 +1007,13 @@ pub(crate) async fn prove_token_element(
         return Ok(None);
     };
     let (xid, identity) = (*window_id, element.identity.clone());
+    let observed = element.clone();
+    if tokio::task::spawn_blocking(move || crate::atspi::is_on_a_page_left(&observed))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(page_left_refusal(tool, *element_index));
+    }
     let proof = tokio::task::spawn_blocking(move || {
         crate::atspi::require_window_element(
             pid,
@@ -1089,6 +1096,16 @@ pub(crate) fn stale_observed_element(
             ))
             .with_structured(json!({ "code": "stale_element_token", "effect": "none" }))
         })
+}
+
+/// The element's page is a tab the person has left: what was asked for would
+/// happen where nobody looks, in a page the reads leave out.
+fn page_left_refusal(tool: &str, idx: usize) -> ToolResult {
+    ToolResult::error(format!(
+        "refusing {tool}: stale_element_token: element [{idx}] is in a page this window no longer \
+         shows; another tab is shown now. Nothing was sent; re-snapshot with get_window_state"
+    ))
+    .with_structured(json!({ "code": "stale_element_token", "effect": "none" }))
 }
 
 pub(crate) fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {

@@ -844,6 +844,7 @@ mod tests {
 
     fn node(role: &str, name: &str, value: Option<&str>, actions: &[&str]) -> AtspiNode {
         AtspiNode {
+            value_unread: false,
             element_index: (!actions.is_empty()).then_some(0),
             role: role.to_owned(),
             name: Some(name.to_owned()),

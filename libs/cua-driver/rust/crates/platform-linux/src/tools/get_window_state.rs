@@ -477,6 +477,8 @@ fn build_element_entry(
     let value = crate::atspi::native::shown_value(n.value.as_deref(), &n.role, n.in_web_content);
     if let Some(value) = value {
         entry["value"] = json!(value);
+    } else if n.value_unread {
+        entry["value_description"] = json!(crate::atspi::native::VALUE_NOT_READ);
     }
     if let Some(enabled) = n.enabled {
         entry["enabled"] = json!(enabled);
@@ -1467,6 +1469,7 @@ mod get_window_state_actions_tests {
 
     fn node(actions: Vec<String>) -> AtspiNode {
         AtspiNode {
+            value_unread: false,
             element_index: Some(1),
             role: "button".to_owned(),
             name: Some("ok".to_owned()),

@@ -71,6 +71,9 @@ pub struct AtspiNode {
     pub role: String,
     pub name: Option<String>,
     pub value: Option<String>,
+    /// A field one can type into whose text could not be read, which is not an
+    /// empty one ([`native::VALUE_NOT_READ`]).
+    pub value_unread: bool,
     /// Checked state when the accessibility backend exposes one for a toggle.
     pub checked: Option<bool>,
     /// Enabled state when the accessibility backend returned a state set.
@@ -433,6 +436,16 @@ pub fn element_showing_observed(element: &cache::CachedElement) -> Result<bool> 
     native::element_showing_ref(object_ref)
 }
 
+/// Whether the element a snapshot observed is in a web page its window no
+/// longer shows. False when that cannot be told. Never re-walks.
+pub fn is_on_a_page_left(element: &cache::CachedElement) -> bool {
+    element.in_web_content
+        && element
+            .object_ref
+            .as_ref()
+            .is_some_and(native::is_on_a_page_left_ref)
+}
+
 /// Whether the exact object a snapshot observed is enabled right now. `None`
 /// when it exposes no state set. Never re-walks.
 pub fn element_enabled_observed(element: &cache::CachedElement) -> Result<Option<bool>> {
@@ -537,6 +550,11 @@ pub fn perform_action_at_point_in(
                     tracing::debug!(
                         "cached hit-test element {idx} (pid {pid}) is a {} container; skipping",
                         element.role
+                    );
+                } else if is_on_a_page_left(&element) {
+                    tracing::debug!(
+                        "cached hit-test element {idx} (pid {pid}) is in a page its window no \
+                         longer shows; skipping"
                     );
                 } else if let Some(object_ref) = element.object_ref {
                     match native::perform_action_ref(&object_ref) {
@@ -1455,6 +1473,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     let mut nodes = vec![];
 
     let root_node = AtspiNode {
+        value_unread: false,
         element_index: Some(0),
         role: "window".into(),
         name: if title.is_empty() {
@@ -1565,6 +1584,7 @@ mod budget_tests {
     fn walked(truncation: Option<native::Truncation>) -> native::WalkedTree {
         let node =
             |idx: usize, role: &str, name: &str, depth: usize, actions: Vec<String>| AtspiNode {
+                value_unread: false,
                 element_index: Some(idx),
                 role: role.into(),
                 name: Some(name.into()),
@@ -1705,6 +1725,7 @@ mod token_dispatch_tests {
         // as the consent control a walk of window B found.
         let pid = 515_252;
         let node = |path: &str| AtspiNode {
+            value_unread: false,
             element_index: Some(3),
             role: "push button".into(),
             name: Some("Cancel".into()),

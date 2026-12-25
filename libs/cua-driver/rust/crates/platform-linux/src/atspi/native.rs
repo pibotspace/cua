@@ -733,6 +733,8 @@ struct Visited<'a> {
     /// tooltip there ("Play"/"Pause", "Look in"), GTK its tooltip text.
     description: String,
     value: Option<String>,
+    /// A field one can type into whose text could not be read.
+    value_unread: bool,
     document_uri: Option<String>,
     checked: Option<bool>,
     enabled: Option<bool>,
@@ -811,6 +813,36 @@ struct Collected<'a> {
 fn is_document_role(role: &str) -> bool {
     let r = role.to_ascii_lowercase();
     r.contains("document") || r == "embedded"
+}
+
+/// What a field's row says when its text could not be read. Without a word it
+/// would look empty, and new text would be written beside the old.
+pub const VALUE_NOT_READ: &str = "value could not be read";
+
+/// How long asking again for a text may take: per element that is written to,
+/// and for all fields of one tree read together.
+const TEXT_RETRY_WITHIN: Duration = Duration::from_millis(300);
+
+/// The first 4,096 characters of a `Text` interface and the length of all of
+/// it. `None` when either could not be read, which is not the same as empty.
+async fn text_of(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) -> Option<(String, i32)> {
+    let text = call(proxies.text()).await?.ok()?;
+    let length = call(text.character_count()).await?.ok()?;
+    if length == 0 {
+        return Some((String::new(), 0));
+    }
+    let start = call(text.get_text(0, length.min(4096))).await?.ok()?;
+    Some((start, length))
+}
+
+/// Whether a text that was read says what the field holds. One that says it
+/// has characters and then gives none does not.
+fn is_text_read(text: Option<&(String, i32)>) -> bool {
+    text.is_some_and(|(start, length)| *length == 0 || !start.is_empty())
+}
+
+fn is_web_page_role(role_lower: &str) -> bool {
+    matches!(role_lower, "document web" | "document frame")
 }
 
 fn is_web_process_bus(name: &str) -> bool {
@@ -1981,6 +2013,8 @@ async fn collect_visited_bounded_opts<'a>(
     }
     let mut stack: Vec<(RawObjectRef, usize, bool, usize)> = ordered.into_iter().rev().collect();
     let mut value_text_asks = VALUE_TEXT_ASKS;
+    // For all fields of this read whose text has to be asked for again.
+    let mut text_retry_left = TEXT_RETRY_WITHIN;
     // Direct children of a `menu bar`: a top-level menu whose popup is not
     // open keeps its child count but is not descended into.
     let mut menubar_children: std::collections::HashSet<(String, String)> =
@@ -2018,6 +2052,10 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
+
+    // The pages each window names as the ones it shows, asked for once.
+    let mut named_pages: std::collections::HashMap<usize, Vec<RawObjectRef>> =
+        std::collections::HashMap::new();
 
     while let Some((oref, depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
         if budget == 0 {
@@ -2166,10 +2204,30 @@ async fn collect_visited_bounded_opts<'a>(
         };
         let focused = matches!(state_r.as_ref(), Some(Ok(s)) if s.contains(State::Focused));
         let role_lower = role.to_ascii_lowercase();
+        // Firefox keeps the pages of its other tabs in the tree, and one it
+        // loads ahead for the next new tab. Nobody sees them, and reading them
+        // uses up the budget. The missing `Showing` alone does not tell them
+        // apart: a covered or minimised window shows no page at all, so the
+        // window's own word is needed. A frame inside a page stays, wherever
+        // it is scrolled to, and so does a page whose state is not known.
+        if !in_web_doc
+            && is_web_page_role(&role_lower)
+            && matches!(state_r.as_ref(), Some(Ok(state)) if !is_showing_state(state))
+        {
+            let named = match named_pages.entry(frame_ordinal) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(first) => {
+                    first.insert(embedded_pages(conn, &seeds[frame_ordinal]).await)
+                }
+            };
+            if is_page_of_another_tab(&oref, named) {
+                huge_containers.retain(|(_, at)| *at < visited.len());
+                continue;
+            }
+        }
         // Chromium puts the Document interface on nearly every node; only a
         // document's own URI names the rendered page, so read it there alone.
-        let has_document = ifaces.contains(Interface::Document)
-            && matches!(role_lower.as_str(), "document web" | "document frame");
+        let has_document = ifaces.contains(Interface::Document) && is_web_page_role(&role_lower);
         let checked = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -2214,6 +2272,8 @@ async fn collect_visited_bounded_opts<'a>(
         let mut value_text: Option<String> = None;
         let mut document_uri: Option<String> = None;
         let mut text_content = String::new();
+        let takes_text = has_editable && !role_lower.contains("password");
+        let mut value_unread = takes_text && has_text && !has_value;
         if has_action || has_value || has_text || has_document {
             if let Some(Ok(proxies)) = call(acc.proxies()).await {
                 if has_action {
@@ -2245,18 +2305,17 @@ async fn collect_visited_bounded_opts<'a>(
                 // Text content is where editable/entry text (the typed string)
                 // lives; `name` is usually empty for such widgets.
                 if has_text {
-                    if let Some(Ok(tp)) = call(proxies.text()).await {
-                        let count = call(tp.character_count())
+                    let mut text = text_of(&proxies).await;
+                    if value_unread && !is_text_read(text.as_ref()) && !text_retry_left.is_zero() {
+                        let asked = tokio::time::Instant::now();
+                        text = tokio::time::timeout(text_retry_left, text_of(&proxies))
                             .await
-                            .and_then(|r| r.ok())
-                            .unwrap_or(0);
-                        if count > 0 {
-                            let end = count.min(4096);
-                            if let Some(Ok(t)) = call(tp.get_text(0, end)).await {
-                                text_content = t;
-                            }
-                        }
+                            .ok()
+                            .flatten();
+                        text_retry_left = text_retry_left.saturating_sub(asked.elapsed());
                     }
+                    value_unread &= !is_text_read(text.as_ref());
+                    text_content = text.map(|(start, _)| start).unwrap_or_default();
                 }
                 if has_value && in_web_doc && is_spin_button(&role_lower) {
                     value_text =
@@ -2282,8 +2341,7 @@ async fn collect_visited_bounded_opts<'a>(
         // ValuePattern). Without it a named entry ("Note") hides what it holds
         // from `elements[].value` and `verify_state`.
         // A password field's content is never surfaced.
-        let editable_text = has_editable && !role_lower.contains("password");
-        value = editable_text_value(editable_text, has_value, value, &text_content);
+        value = editable_text_value(takes_text, has_value, value, &text_content);
         if has_value && in_web_doc && is_spin_button(&role_lower) {
             value = web_spin_value(value, value_text, &text_content);
         }
@@ -2446,6 +2504,7 @@ async fn collect_visited_bounded_opts<'a>(
             name,
             description,
             value,
+            value_unread,
             document_uri,
             checked,
             enabled,
@@ -2530,6 +2589,191 @@ fn is_value_control_role(role_lower: &str) -> bool {
         role_lower,
         "spin button" | "slider" | "scroll bar" | "progress bar" | "combo box" | "entry" | "text"
     )
+}
+
+/// Whether `node` still hangs in the tree of `window`: from parent to parent,
+/// each of which lists the one below. A page that was replaced or moved to
+/// another window can go on living without that.
+async fn hangs_in_window(
+    conn: &AccessibilityConnection,
+    node: &RawObjectRef,
+    window: &RawObjectRef,
+) -> bool {
+    /// More levels than any browser has above its pages.
+    const LEVELS: usize = 24;
+    let mut below = node.clone();
+    for _ in 0..LEVELS {
+        let Some(Ok(acc)) = call(accessible_for(conn, &below)).await else {
+            return false;
+        };
+        let Some(Ok(parent)) = call(acc.parent()).await else {
+            return false;
+        };
+        let Some(parent) = RawObjectRef::from_atspi(&parent) else {
+            return false;
+        };
+        let Some(Ok(listed)) = call(raw_children(conn.connection(), &parent)).await else {
+            return false;
+        };
+        if !listed.iter().any(|child| child.path == below.path) {
+            return false;
+        }
+        if parent.path == window.path {
+            return true;
+        }
+        below = parent;
+    }
+    false
+}
+
+/// Whether `node` is a living web page in the tree of `window`.
+async fn is_page_in_window(
+    conn: &AccessibilityConnection,
+    node: &RawObjectRef,
+    window: &RawObjectRef,
+) -> bool {
+    let Some(Ok(page)) = call(accessible_for(conn, node)).await else {
+        return false;
+    };
+    let (role, state) = tokio::join!(call(page.get_role_name()), call(page.get_state()));
+    let (Some(Ok(role)), Some(Ok(state))) = (role, state) else {
+        return false;
+    };
+    is_web_page_role(&role.to_ascii_lowercase())
+        && !state.contains(State::Defunct)
+        && hangs_in_window(conn, node, window).await
+}
+
+/// The web pages `window` itself names as the ones it shows (`EMBEDS`). None at
+/// all when one of them cannot be proven to be a page in this window: a page
+/// that was named must not be taken for another tab's.
+async fn embedded_pages(
+    conn: &AccessibilityConnection,
+    window: &RawObjectRef,
+) -> Vec<RawObjectRef> {
+    let Some(Ok(acc)) = call(accessible_for(conn, window)).await else {
+        dlog!("window not reached for the pages it shows; none is left out");
+        return Vec::new();
+    };
+    let Some(Ok(relations)) = call(acc.get_relation_set()).await else {
+        dlog!("window did not say which pages it shows; none is left out");
+        return Vec::new();
+    };
+    let targets = relations
+        .into_iter()
+        .filter(|(kind, _)| *kind == atspi::RelationType::Embeds)
+        .flat_map(|(_, targets)| targets);
+    let mut pages = Vec::new();
+    for target in targets {
+        match RawObjectRef::from_atspi(&target) {
+            Some(raw) if is_page_in_window(conn, &raw, window).await => pages.push(raw),
+            _ => {
+                dlog!("the window names something that is no page in it; none is left out");
+                return Vec::new();
+            }
+        }
+    }
+    pages
+}
+
+/// Whether `page`, a web page that does not say it is showing, belongs to
+/// another tab: its window names the pages it shows, and this is none of them.
+fn is_page_of_another_tab(page: &RawObjectRef, named: &[RawObjectRef]) -> bool {
+    !named.is_empty()
+        && named
+            .iter()
+            .all(|shown| shown.name == page.name && shown.path != page.path)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_page_the_window_does_not_name_belongs_to_another_tab() {
+    let page = |name: &str, path: &str| RawObjectRef {
+        name: name.to_owned(),
+        path: path.to_owned(),
+    };
+    let (shown, other) = (page(":1.7", "/a/1"), page(":1.7", "/a/2"));
+    assert!(is_page_of_another_tab(&other, std::slice::from_ref(&shown)));
+    assert!(!is_page_of_another_tab(
+        &shown,
+        std::slice::from_ref(&shown)
+    ));
+    // Two pages side by side.
+    assert!(!is_page_of_another_tab(
+        &other,
+        &[shown.clone(), other.clone()]
+    ));
+    // A window that names no page keeps them all.
+    assert!(!is_page_of_another_tab(&other, &[]));
+    // Addresses of two different bus names cannot be compared.
+    assert!(!is_page_of_another_tab(&page("org.app", "/a/2"), &[shown]));
+}
+
+/// The outermost web page around `node` and the top-level window it is in.
+async fn page_and_window_of(
+    conn: &AccessibilityConnection,
+    node: &RawObjectRef,
+) -> Option<(RawObjectRef, RawObjectRef)> {
+    /// Far more than any page nests.
+    const LEVELS: usize = 256;
+    let (mut at, mut page) = (node.clone(), None);
+    for _ in 0..LEVELS {
+        let acc = call(accessible_for(conn, &at)).await?.ok()?;
+        let (role, parent) = tokio::join!(call(acc.get_role_name()), call(acc.parent()));
+        let role = role?.ok()?.to_ascii_lowercase();
+        if is_web_page_role(&role) {
+            page = Some(at.clone());
+        }
+        let parent = RawObjectRef::from_atspi(&parent?.ok()?)?;
+        let above = call(accessible_for(conn, &parent)).await?.ok()?;
+        if call(above.get_role_name()).await?.ok()? == "application" {
+            return Some((page?, at));
+        }
+        at = parent;
+    }
+    None
+}
+
+async fn says_showing(conn: &AccessibilityConnection, node: &RawObjectRef) -> Option<bool> {
+    let acc = call(accessible_for(conn, node)).await?.ok()?;
+    Some(is_showing_state(&call(acc.get_state()).await?.ok()?))
+}
+
+/// Whether `object_ref` is in a web page its window no longer shows, because
+/// the person went to another tab. False whenever that cannot be told, as for
+/// a covered window that does not name its page.
+pub fn is_on_a_page_left_ref(object_ref: &ObjectRef) -> bool {
+    bounded_for(
+        PAGE_LEFT_BUDGET,
+        async {
+            let node = raw_ref(object_ref);
+            let left = async {
+                let conn = shared_connection().await.ok()?;
+                // An element in sight answers at once.
+                if says_showing(conn, &node).await? {
+                    return Some(false);
+                }
+                let (page, window) = page_and_window_of(conn, &node).await?;
+                if says_showing(conn, &page).await? {
+                    return Some(false);
+                }
+                let named = embedded_pages(conn, &window).await;
+                Some(is_page_of_another_tab(&page, &named))
+            };
+            Ok(left.await.unwrap_or(false))
+        },
+        || Ok(false),
+    )
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn a_text_that_was_not_read_is_not_an_empty_one() {
+    assert!(is_text_read(Some(&(String::new(), 0))));
+    assert!(is_text_read(Some(&("old".to_owned(), 3))));
+    assert!(!is_text_read(None));
+    assert!(!is_text_read(Some(&(String::new(), 3))));
 }
 
 /// The name of the first `LABELLED_BY` target of `acc`, when it has one.
@@ -2725,6 +2969,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             let attrs = indexed_row_attrs(v.enabled, &v.actions);
             let val_part = match &v.value {
                 Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
+                None if v.value_unread => format!(" ({VALUE_NOT_READ})"),
                 _ => String::new(),
             };
             let description_shown = (!v.description.is_empty() && v.description != name)
@@ -2767,6 +3012,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                     Some(name)
                 },
                 value: shown_value(v.value.as_deref(), &v.role, v.in_web_doc),
+                value_unread: v.value_unread,
                 checked: v.checked,
                 enabled: v.enabled,
                 selected: v.selected,
@@ -4660,6 +4906,8 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
 /// Budget for a single cached-object action: a handful of round-trips to one
 /// live object, never a walk.
 const REF_ACTION_BUDGET: Duration = Duration::from_secs(3);
+/// Budget for telling whether an element's page is still the one shown.
+const PAGE_LEFT_BUDGET: Duration = Duration::from_secs(1);
 
 fn raw_ref(object_ref: &ObjectRef) -> RawObjectRef {
     RawObjectRef {
@@ -7632,15 +7880,15 @@ pub fn read_contents_ref(object_ref: &ObjectRef) -> Result<Option<Contents>> {
                 }
             }
             if ifaces.contains(Interface::Text) {
-                if let Some(Ok(tp)) = call(proxies.text()).await {
-                    let count = call(tp.character_count())
+                // Unknown stays unknown: taken for empty, the text the field had
+                // all along would look like the one just written.
+                contents.text = match text_of(&proxies).await {
+                    Some(text) => Some(text),
+                    None => tokio::time::timeout(TEXT_RETRY_WITHIN, text_of(&proxies))
                         .await
-                        .and_then(|r| r.ok())
-                        .unwrap_or(0);
-                    if let Some(Ok(t)) = call(tp.get_text(0, count.min(4096))).await {
-                        contents.text = Some((t, count));
-                    }
-                }
+                        .ok()
+                        .flatten(),
+                };
             }
             if ifaces.contains(Interface::Value) && is_spin_button(&role) {
                 let text = contents.text.as_ref().map_or("", |(text, _)| text.as_str());

@@ -347,6 +347,10 @@ impl WriteSeen {
 /// keys of a text it is to compose into other characters, so a text beyond
 /// ASCII must be the only change.
 fn shows_new_text(before: &Contents, after: &Contents, text: &str, selected: Selected) -> bool {
+    // A text that could be read only once says nothing about a change.
+    if before.text.is_some() != after.text.is_some() {
+        return false;
+    }
     let (Some((old, old_len)), Some((new, new_len))) = (&before.text, &after.text) else {
         return true;
     };
@@ -535,6 +539,22 @@ mod type_text_readback_tests {
             judged("entry", "ab", holds("x"), None),
         ] {
             assert_eq!(blind.structured_content.unwrap()["effect"], "unverifiable");
+        }
+    }
+
+    #[test]
+    fn a_text_read_only_once_never_confirms_what_was_there_already() {
+        let three = |text: Option<&str>| {
+            Some(Contents {
+                number: Some("3.0".into()),
+                text: text.map(|text| (text.into(), text.len() as i32)),
+                ..Default::default()
+            })
+        };
+        for (before, after) in [(None, Some("3")), (Some("3"), None)] {
+            let result = judged("spin button", "3", three(before), three(after));
+            assert_ne!(result.is_error, Some(true));
+            assert_eq!(result.structured_content.unwrap()["effect"], "unverifiable");
         }
     }
 
