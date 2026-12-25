@@ -109,9 +109,13 @@ impl Tool for SetValueTool {
         let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
             let before = crate::atspi::read_contents_token(&target);
             crate::atspi::set_value_token(pid, &target, &value_for_task)?;
-            let after =
-                crate::atspi::contents_after_write(&target, before.as_ref(), &value_for_task);
-            Ok((before, after))
+            let after = crate::atspi::contents_after_write(
+                &target,
+                before.as_ref(),
+                &value_for_task,
+                || false,
+            );
+            Ok((before, after.contents))
         })
         .await;
         let ax_error = match ax {

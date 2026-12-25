@@ -877,6 +877,47 @@ pub fn focus_token_for_keys(
     Ok(selected.unwrap_or(native::Selected::Nothing))
 }
 
+/// GTK 4 has names of its own for its text fields.
+fn is_text_field_role(role: &str) -> bool {
+    [
+        "entry",
+        "text",
+        "password text",
+        "text box",
+        "textbox",
+        "search box",
+    ]
+    .contains(&role.to_ascii_lowercase().as_str())
+}
+
+#[cfg(test)]
+#[test]
+fn text_fields_of_gtk_3_and_4_are_known() {
+    for role in ["text", "Entry", "password text", "text box", "search box"] {
+        assert!(is_text_field_role(role), "{role}");
+    }
+    for role in ["spin button", "combo box", "terminal", "table cell", ""] {
+        assert!(!is_text_field_role(role), "{role}");
+    }
+}
+
+/// Whether the token's element is a plain text field that takes a text in one
+/// write; `false` when that cannot be told. See [`native::takes_text_at_once_ref`].
+pub fn takes_text_at_once(
+    token: &TokenElement,
+    text: &str,
+    selection_made_by_driver: bool,
+) -> bool {
+    !token.observed.in_web_content
+        && is_text_field_role(&token.observed.role)
+        && token
+            .object()
+            .and_then(|object| {
+                native::takes_text_at_once_ref(object, text, selection_made_by_driver)
+            })
+            .unwrap_or(false)
+}
+
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
     token.act(
@@ -937,45 +978,126 @@ const WRITE_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
 /// arrive one by one, and a read can fall between two of them.
 const WRITE_QUIET: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// [`WRITE_QUIET`] for a long text, which an app may show in larger steps.
+const LONG_WRITE_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Up to this many characters a text is a short one.
+const SHORT_WRITE: usize = 100;
+
+/// What every further character adds while the text still grows: keys wait in
+/// the app's queue after the last one is sent.
+const WRITE_PER_CHARACTER: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Most of it all: a caller may give up on a call after 15 s.
+const WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(9);
+
+/// How long to look for a text of so many characters.
+struct Patience {
+    settle: std::time::Duration,
+    quiet: std::time::Duration,
+    limit: std::time::Duration,
+}
+
+impl Patience {
+    fn for_text(characters: usize) -> Self {
+        let more = u32::try_from(characters.saturating_sub(SHORT_WRITE)).unwrap_or(u32::MAX);
+        Self {
+            settle: WRITE_SETTLE,
+            quiet: if more == 0 {
+                WRITE_QUIET
+            } else {
+                LONG_WRITE_QUIET
+            },
+            limit: WRITE_LIMIT.min(WRITE_SETTLE + WRITE_PER_CHARACTER.saturating_mul(more)),
+        }
+    }
+}
+
+/// What an element holds after a write.
+#[derive(Debug, Default, PartialEq)]
+pub struct AfterWrite {
+    /// `None` when it cannot be read, or the look ended early.
+    pub contents: Option<native::Contents>,
+    /// The time ran out while the contents still changed.
+    pub still_arriving: bool,
+}
+
 /// The token element's contents after `text` was written: at once when they
-/// changed and hold it, else once a change stayed for [`WRITE_QUIET`], and
-/// after [`WRITE_SETTLE`] in any case.
+/// changed and hold it, else once they stayed as they are for a moment. While
+/// a long text still grows it is waited for, up to a limit. `stopped` ends the
+/// wait early, and then the contents say nothing.
 pub fn contents_after_write(
     token: &TokenElement,
     before: Option<&native::Contents>,
     text: &str,
-) -> Option<native::Contents> {
+    stopped: impl Fn() -> bool,
+) -> AfterWrite {
+    let characters = text.chars().count();
     let arrived = |now: &native::Contents| {
         now.agrees(text)
-            || now
-                .text
-                .as_ref()
-                .is_some_and(|(held, _)| held.contains(text))
+            || times_held(Some(now), text) > times_held(before, text)
+            || grew_by(before, now, characters)
     };
-    settled_contents(before, WRITE_SETTLE, arrived, || read_contents_token(token))
+    settled_contents(
+        before,
+        Patience::for_text(characters),
+        arrived,
+        stopped,
+        || read_contents_token(token),
+    )
+}
+
+/// The same text may have been there before.
+fn times_held(contents: Option<&native::Contents>, text: &str) -> usize {
+    contents
+        .and_then(|contents| contents.text.as_ref())
+        .map_or(0, |(held, _)| held.matches(text).count())
+}
+
+/// Whether a text of which only the start is read got so many characters longer.
+fn grew_by(before: Option<&native::Contents>, now: &native::Contents, characters: usize) -> bool {
+    let (Some((_, old)), Some((held, new))) = (before.and_then(|b| b.text.as_ref()), &now.text)
+    else {
+        return false;
+    };
+    usize::try_from(*new).is_ok_and(|new| {
+        new > held.chars().count() && new >= characters.saturating_add((*old).max(0) as usize)
+    })
 }
 
 fn settled_contents(
     before: Option<&native::Contents>,
-    limit: std::time::Duration,
+    patience: Patience,
     arrived: impl Fn(&native::Contents) -> bool,
+    stopped: impl Fn() -> bool,
     mut read: impl FnMut() -> Option<native::Contents>,
-) -> Option<native::Contents> {
-    let deadline = std::time::Instant::now() + limit;
+) -> AfterWrite {
+    let start = std::time::Instant::now();
     let mut last = None;
-    let mut last_change = std::time::Instant::now();
+    let mut last_change = start;
     loop {
         let now = read();
         if now != last {
             last_change = std::time::Instant::now();
         }
         let changed = now.as_ref() != before;
+        let quiet = last_change.elapsed() >= patience.quiet;
+        let waited = start.elapsed();
         if before.is_none()
-            || std::time::Instant::now() >= deadline
-            || changed
-                && (now.as_ref().is_some_and(&arrived) || last_change.elapsed() >= WRITE_QUIET)
+            || changed && (quiet || now.as_ref().is_some_and(&arrived))
+            || !changed && waited >= patience.settle
+            || waited >= patience.limit
         {
-            return now;
+            return AfterWrite {
+                still_arriving: before.is_some()
+                    && changed
+                    && !quiet
+                    && !now.as_ref().is_some_and(&arrived),
+                contents: now,
+            };
+        }
+        if stopped() {
+            return AfterWrite::default();
         }
         last = now;
         std::thread::sleep(std::time::Duration::from_millis(40));
@@ -994,18 +1116,83 @@ fn a_write_that_shows_late_is_waited_for_and_one_that_never_does_is_not_forever(
     let before = holds("old");
     let mut reads = 0;
     let arrived = |now: &native::Contents| now.agrees("old new");
-    let late = settled_contents(before.as_ref(), WRITE_SETTLE, arrived, || {
+    let short = || Patience::for_text(4);
+    let nobody = || false;
+    let late = settled_contents(before.as_ref(), short(), arrived, nobody, || {
         reads += 1;
         // Half of it shows first.
         holds(["old", "old", "old n", "old new"][reads.min(4) - 1])
     });
-    assert_eq!((late, reads), (holds("old new"), 4));
-    let zero = std::time::Duration::ZERO;
-    let never = settled_contents(before.as_ref(), zero, arrived, || holds("old"));
-    assert_eq!(never, before);
-    let long = std::time::Duration::from_secs(60);
-    let other = settled_contents(before.as_ref(), long, arrived, || holds("OLD NEW"));
-    assert_eq!(other, holds("OLD NEW"));
+    assert_eq!((late.contents, reads), (holds("old new"), 4));
+    let zero = Patience {
+        settle: std::time::Duration::ZERO,
+        ..short()
+    };
+    let never = settled_contents(before.as_ref(), zero, arrived, nobody, || holds("old"));
+    assert_eq!(
+        (never.contents, never.still_arriving),
+        (before.clone(), false)
+    );
+    let other = settled_contents(before.as_ref(), short(), arrived, nobody, || {
+        holds("OLD NEW")
+    });
+    assert_eq!(
+        (other.contents, other.still_arriving),
+        (holds("OLD NEW"), false)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_text_that_still_grows_is_waited_for_up_to_a_limit_or_until_the_person_comes() {
+    let of = |length: usize| {
+        Some(native::Contents {
+            text: Some(("a".repeat(length.min(50)), length as i32)),
+            ..Default::default()
+        })
+    };
+    let nobody = || false;
+    let growing = |step: usize, most: usize| {
+        let mut length = 0;
+        move || {
+            length = most.min(length + step);
+            of(length)
+        }
+    };
+    let before = of(0);
+    // Longer than a short text is waited for, and whole in the end.
+    let whole = |now: &native::Contents| grew_by(before.as_ref(), now, 3000);
+    let start = std::time::Instant::now();
+    let read = growing(150, 3000);
+    let seen = settled_contents(
+        before.as_ref(),
+        Patience::for_text(3000),
+        whole,
+        nobody,
+        read,
+    );
+    assert_eq!((seen.contents, seen.still_arriving), (of(3000), false));
+    assert!(start.elapsed() > WRITE_SETTLE);
+    // The time runs out while it still grows.
+    let soon = Patience {
+        limit: WRITE_QUIET,
+        ..Patience::for_text(3000)
+    };
+    let seen = settled_contents(before.as_ref(), soon, whole, nobody, growing(1, 3000));
+    assert!(seen.still_arriving);
+    // The person comes: nothing is said about the contents.
+    let long = Patience::for_text(3000);
+    let seen = settled_contents(before.as_ref(), long, whole, || true, growing(1, 3000));
+    assert_eq!(seen, AfterWrite::default());
+    // Text that was there before is not the new one.
+    assert_eq!(times_held(of(3).as_ref(), "aaa"), 1);
+    assert_eq!(times_held(of(4).as_ref(), "aaa"), 1);
+    assert_eq!(times_held(of(6).as_ref(), "aaa"), 2);
+    // The limit grows with the text, not for a short one, and ends.
+    let limit = |characters| Patience::for_text(characters).limit;
+    assert_eq!(limit(SHORT_WRITE), WRITE_SETTLE);
+    assert!(limit(351) < limit(3000));
+    assert_eq!(limit(usize::MAX), WRITE_LIMIT);
 }
 
 /// Screen bounds of the token's element: the frame its snapshot recorded, or

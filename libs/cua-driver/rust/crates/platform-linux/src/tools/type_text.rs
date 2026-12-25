@@ -196,10 +196,17 @@ async fn write_to_token(
     let written = tokio::task::spawn_blocking(move || {
         let before = crate::atspi::read_contents_token(&target);
         crate::atspi::type_into_token(pid, &target, &text_at)?;
-        let after = crate::atspi::contents_after_write(&target, before.as_ref(), &text_at);
+        // In the background the person is at work elsewhere all the time.
+        let watch = delivery
+            .is_foreground()
+            .then(crate::input::PersonWatch::start);
+        let after = crate::atspi::contents_after_write(&target, before.as_ref(), &text_at, || {
+            watch.as_ref().is_some_and(|watch| watch.person_came())
+        });
         anyhow::Ok(WriteSeen {
             before,
-            after,
+            after: after.contents,
+            still_arriving: after.still_arriving,
             selected: Selected::Nothing,
         })
     })
@@ -225,6 +232,7 @@ async fn write_to_token(
 struct WriteSeen {
     before: Option<Contents>,
     after: Option<Contents>,
+    still_arriving: bool,
     selected: Selected,
 }
 
@@ -265,6 +273,9 @@ impl WriteSeen {
         };
         if text.is_empty() || sent.is_error == Some(true) {
             return sent;
+        }
+        if self.still_arriving {
+            return text_still_arriving_result(sent);
         }
         let idx = token.index;
         let quote = |held: Option<String>| {
@@ -367,6 +378,20 @@ fn shows_new_text(before: &Contents, after: &Contents, text: &str, selected: Sel
     })
 }
 
+/// The error when all of `sent` went out and the element was still taking it in
+/// when the time was up. No refusal, and no success a caller may build on.
+fn text_still_arriving_result(sent: ToolResult) -> ToolResult {
+    let mut structured = sent.structured_content.unwrap_or_else(|| json!({}));
+    structured["code"] = json!("text_still_arriving");
+    structured["verified"] = json!(false);
+    structured["effect"] = json!("unverifiable");
+    ToolResult::error(
+        "type_text: all of the text was sent and is still coming in. Do not send it again: wait, \
+         then read the field.",
+    )
+    .with_structured(structured)
+}
+
 /// The error when the element still holds its old text after `sent`. It may
 /// still take the text, so this is no refusal: read before typing again.
 fn text_not_taken_result(idx: usize, sent: ToolResult, readback: Option<String>) -> ToolResult {
@@ -401,6 +426,7 @@ fn type_keys_into(
     token: Option<&TokenElement>,
     text: &str,
     keys_started: &std::sync::atomic::AtomicBool,
+    person_came: impl Fn() -> bool,
     type_keys: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<WriteSeen> {
     let selected = match token {
@@ -413,11 +439,13 @@ fn type_keys_into(
     let before = token.and_then(crate::atspi::read_contents_token);
     keys_started.store(true, std::sync::atomic::Ordering::SeqCst);
     type_keys()?;
-    let after =
-        token.and_then(|token| crate::atspi::contents_after_write(token, before.as_ref(), text));
+    let after = token.map_or_else(Default::default, |token| {
+        crate::atspi::contents_after_write(token, before.as_ref(), text, person_came)
+    });
     Ok(WriteSeen {
         before,
-        after,
+        after: after.contents,
+        still_arriving: after.still_arriving,
         selected,
     })
 }
@@ -463,9 +491,26 @@ mod type_text_readback_tests {
         WriteSeen {
             before,
             after,
+            still_arriving: false,
             selected,
         }
         .judge(&token(role), text, sent, false)
+    }
+
+    #[test]
+    fn a_text_still_coming_in_is_neither_confirmed_nor_lost() {
+        let sent = ToolResult::text("Typed.").with_structured(type_text_structured("k", 2, false));
+        let result = WriteSeen {
+            before: holds(""),
+            after: holds("hel"),
+            still_arriving: true,
+            selected: Selected::Nothing,
+        }
+        .judge(&token("entry"), "hello", sent, false);
+        assert_eq!(result.is_error, Some(true));
+        let s = result.structured_content.unwrap();
+        assert_eq!(s["effect"], "unverifiable");
+        assert_eq!(s["code"], "text_still_arriving");
     }
 
     #[test]
@@ -516,6 +561,7 @@ mod type_text_readback_tests {
             WriteSeen {
                 before,
                 after,
+                still_arriving: false,
                 selected,
             }
             .judge(&token("entry"), text, sent, false)
@@ -573,6 +619,7 @@ mod type_text_readback_tests {
             let seen = WriteSeen {
                 before,
                 after,
+                still_arriving: false,
                 selected,
             };
             let s = seen
@@ -600,6 +647,7 @@ mod type_text_readback_tests {
             WriteSeen {
                 before: count(old),
                 after: count(new),
+                still_arriving: false,
                 selected,
             }
             .judge(&token("entry"), text, sent, false)
@@ -1266,9 +1314,14 @@ impl Tool for TypeTextTool {
                         xid,
                         crate::interaction::session_policy().typing,
                         || {
-                            type_keys_into(pid, element.as_ref(), &text_w, &started, || {
-                                wayland_focused_paced(&text_w, pacing)
-                            })
+                            type_keys_into(
+                                pid,
+                                element.as_ref(),
+                                &text_w,
+                                &started,
+                                || false,
+                                || wayland_focused_paced(&text_w, pacing),
+                            )
                         },
                     )
                 },
@@ -1364,6 +1417,31 @@ impl Tool for TypeTextTool {
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
+        // A plain GTK or Qt field takes the whole text in one write, addressed
+        // to it. Keys go one by one to whatever has the focus: when the person
+        // presses Tab between two of them, one more can reach the next field.
+        // Web pages, Firefox and terminals do not take such a write, and it
+        // does not replace what is selected, so those get keys.
+        if delivery.is_foreground() && !keys_only {
+            if let Some(element) = token.clone() {
+                let text_at = text.clone();
+                let at_once = tokio::task::spawn_blocking(move || {
+                    let made = super::made_selection::made_in(pid);
+                    !is_gecko_process(pid)
+                        && !is_chromium_embedder(pid)
+                        && !is_webkitgtk_embedder(pid)
+                        && crate::atspi::takes_text_at_once(&element, &text_at, made)
+                })
+                .await
+                .unwrap_or(false);
+                if let (true, Some(element)) = (at_once, &token) {
+                    // An error says that nothing was written: the keys are left.
+                    if let Ok(written) = write_to_token(pid, element, &text, delivery).await {
+                        return written;
+                    }
+                }
+            }
+        }
         // Foreground means the caller explicitly permits activation: behave like
         // a user. Activate the window and confirm it holds the input focus,
         // GrabFocus the indexed element when one was given, then type REAL key
@@ -1389,9 +1467,14 @@ impl Tool for TypeTextTool {
                             // From before the element gets the focus: a Tab
                             // right after that counts too.
                             let watch = crate::input::PersonWatch::start();
-                            type_keys_into(pid, element.as_ref(), &text_f, &started, || {
-                                crate::input::send_type_text_in_front(&text_f, pacing, &watch)
-                            })
+                            type_keys_into(
+                                pid,
+                                element.as_ref(),
+                                &text_f,
+                                &started,
+                                || watch.person_came(),
+                                || crate::input::send_type_text_in_front(&text_f, pacing, &watch),
+                            )
                         },
                     )
                 },

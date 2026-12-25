@@ -5373,6 +5373,73 @@ pub enum Selected {
     Dropped,
 }
 
+/// Toolkits whose own text fields take a whole text in one accessibility write.
+fn takes_whole_text(toolkit: &str) -> bool {
+    ["gtk", "gail", "qt"].contains(&toolkit.trim().to_ascii_lowercase().as_str())
+}
+
+#[cfg(test)]
+#[test]
+fn only_plain_toolkits_take_a_whole_text() {
+    assert!(["GTK", "gtk", "gail", "Qt"]
+        .into_iter()
+        .all(takes_whole_text));
+    for other in [
+        "Gecko",
+        "Chromium",
+        "WebKitGTK",
+        "VCL",
+        "J2SE-access-bridge",
+        "",
+    ] {
+        assert!(!takes_whole_text(other), "{other}");
+    }
+}
+
+/// Whether a cached element takes a text at once: a GTK or Qt field that can be
+/// written, with nothing selected that the text is meant to replace. An
+/// accessibility write leaves a selection as it is. In a field of one line a
+/// line break or a Tab is a key that does something, so `text` with one needs
+/// a field of several lines.
+pub fn takes_text_at_once_ref(
+    object_ref: &ObjectRef,
+    text: &str,
+    made_by_driver: bool,
+) -> Result<bool> {
+    let needs_lines = text.contains(['\n', '\r', '\t']);
+    bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let editable = matches!(
+                call(acc.get_interfaces()).await,
+                Some(Ok(ifaces)) if ifaces.contains(Interface::EditableText)
+            );
+            if !editable
+                || !toolkit_of(&acc)
+                    .await
+                    .is_some_and(|name| takes_whole_text(&name))
+            {
+                return Ok(false);
+            }
+            if needs_lines
+                && !matches!(
+                    call(acc.get_state()).await,
+                    Some(Ok(state)) if state.contains(State::MultiLine)
+                )
+            {
+                return Ok(false);
+            }
+            // A caret nobody can read could stand in a selection.
+            Ok(text_caret(&acc)
+                .await
+                .is_some_and(|caret| caret.chosen(made_by_driver).is_none()))
+        },
+        || Err(anyhow!("text field (cached element) timed out")),
+    )
+}
+
 /// Focus a cached element for real keys, which insert at the caret, as an
 /// accessibility write does, or replace what was selected on purpose; see
 /// [`TextCaret::chosen`]. `None` when the element did not take the focus or

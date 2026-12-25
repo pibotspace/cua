@@ -192,6 +192,7 @@ fn the_table_covers_every_code_agents_hit_most() {
         "menu_path_unavailable",
         "option_not_found",
         "type_text_incomplete",
+        "text_still_arriving",
         "typed_output_mismatch",
         "set_value_unavailable",
         "paste_target_is_browser_chrome",

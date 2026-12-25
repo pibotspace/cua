@@ -566,6 +566,16 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["text_still_arriving"],
+        build: |c| {
+            RecoveryHint::new(
+                "All of the text was sent and the app is still taking it in. Do not type it again. Wait, \
+                 then read the field until its text no longer grows.",
+            )
+            .call(c.read_changes())
+        },
+    },
+    Rule {
         codes: &["write_not_applied", "set_value_unavailable"],
         build: |_| {
             RecoveryHint::new(format!(
