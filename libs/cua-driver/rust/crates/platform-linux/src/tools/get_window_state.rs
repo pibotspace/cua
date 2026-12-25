@@ -474,7 +474,8 @@ fn build_element_entry(
     // otherwise hide the text from a caller reading the structured side,
     // leaving it only in tree_markdown. See the macOS get_window_state builder
     // for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
+    let value = crate::atspi::native::shown_value(n.value.as_deref(), &n.role, n.in_web_content);
+    if let Some(value) = value {
         entry["value"] = json!(value);
     }
     if let Some(enabled) = n.enabled {

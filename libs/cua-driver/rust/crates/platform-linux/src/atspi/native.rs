@@ -597,23 +597,47 @@ fn only_words_beside_a_zero_may_be_a_hint() {
 /// The value of a spin button in a web page. Firefox makes one of every part
 /// of a date or time field: their Value interface always answers 0, what they
 /// show is their text ("05", or the hint "mm" while empty), and `valuetext`
-/// is empty only while the part is. A number that agrees with those is kept
-/// as it is.
+/// is empty only while the part is: then the value is empty too, which
+/// [`shown_value`] keeps apart from one that could not be read. A number that
+/// agrees with those is kept as it is.
 fn web_spin_value(
     number: Option<String>,
     value_text: Option<String>,
     text: &str,
 ) -> Option<String> {
     let shown = match value_text {
-        Some(value_text) if value_text.trim().is_empty() => return None,
+        Some(value_text) if value_text.trim().is_empty() => return Some(String::new()),
         Some(value_text) => value_text,
         None if text.trim().is_empty() => return number,
+        // It may be only the hint of an empty part.
+        None if may_be_a_hint(number.as_deref(), text) => return None,
         None => text.to_owned(),
     };
     match number {
         Some(number) if crate::tools::values_agree(&shown, &number) => Some(number),
         _ => Some(shown),
     }
+}
+
+/// The value as a caller gets it. An empty one is left out like a missing one,
+/// except for a spin button in a web page, where it says that the part is
+/// empty.
+pub(crate) fn shown_value(value: Option<&str>, role: &str, in_web_content: bool) -> Option<String> {
+    value
+        .filter(|value| !value.is_empty() || in_web_content && is_spin_button(role))
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_empty_web_spin_button_shows_an_empty_value() {
+    let spin = |value| shown_value(value, "spin button", true);
+    assert_eq!(spin(Some("")).as_deref(), Some(""));
+    assert_eq!(spin(Some("08")).as_deref(), Some("08"));
+    assert_eq!(spin(None), None);
+    assert_eq!(shown_value(Some(""), "entry", true), None);
+    assert_eq!(shown_value(Some(""), "spin button", false), None);
+    assert_eq!(shown_value(Some("a"), "entry", false).as_deref(), Some("a"));
 }
 
 #[cfg(test)]
@@ -626,7 +650,30 @@ fn a_date_part_reads_as_what_it_shows() {
         web_spin_value(zero(), value_text("05"), "05").as_deref(),
         Some("05")
     );
-    assert_eq!(web_spin_value(zero(), value_text(""), "mm"), None);
+    for hint in ["mm", "\u{6708}", "yyyy"] {
+        assert_eq!(
+            web_spin_value(zero(), value_text(""), hint).as_deref(),
+            Some("")
+        );
+    }
+    for (shown, read) in [("08", "08"), ("17", "17"), ("1995", "1995")] {
+        assert_eq!(
+            web_spin_value(zero(), value_text(shown), shown).as_deref(),
+            Some(read)
+        );
+    }
+    // A word is a value when the control says so, and else may be a hint.
+    assert_eq!(
+        web_spin_value(zero(), value_text("AM"), "AM").as_deref(),
+        Some("AM")
+    );
+    assert_eq!(web_spin_value(zero(), None, "mm"), None);
+    assert_eq!(
+        web_spin_value(Some("3.0".to_owned()), None, "March").as_deref(),
+        Some("March")
+    );
+    // Nothing could be read.
+    assert_eq!(web_spin_value(None, None, ""), None);
     assert_eq!(
         web_spin_value(None, value_text("05"), "05").as_deref(),
         Some("05")
@@ -2719,7 +2766,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 } else {
                     Some(name)
                 },
-                value: v.value.clone().filter(|s| !s.is_empty()),
+                value: shown_value(v.value.as_deref(), &v.role, v.in_web_doc),
                 checked: v.checked,
                 enabled: v.enabled,
                 selected: v.selected,
