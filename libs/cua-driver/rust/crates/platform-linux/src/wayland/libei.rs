@@ -2168,6 +2168,11 @@ pub(super) mod local_eis {
         install().local.control(control);
     }
 
+    /// How many events the server received since [`record`] began.
+    pub(in crate::wayland::libei) fn received() -> usize {
+        install().local.log.lock().unwrap().len()
+    }
+
     /// Run `f` against a local EIS server and return what the server received
     /// from it. A trailing barrier motion guarantees events from commands that
     /// failed early are not still in flight when the log is read.
@@ -2321,7 +2326,7 @@ mod tests {
 
 #[cfg(test)]
 mod typing_route_tests {
-    use super::local_eis::{control, record, Control, Emitted, LocalEis};
+    use super::local_eis::{control, received, record, Control, Emitted, LocalEis};
     use super::*;
 
     const RIGHT_ALT: u32 = 100;
@@ -2616,11 +2621,12 @@ mod typing_route_tests {
         wait_keyboard_ready().unwrap();
     }
 
-    #[test]
-    fn a_text_stops_when_its_tool_call_is_over() {
-        let (result, events) = record(|| {
+    /// Type eleven characters, each a step of its own, in a call that ends when
+    /// `ended` returns. Gives the error and what arrived, and checks that nothing
+    /// goes out once the call is over.
+    fn typed_until(ended: impl FnOnce()) -> (String, Vec<Emitted>) {
+        let ((error, at_the_end), events) = record(|| {
             let action = Action::new(Duration::from_secs(60));
-            let _bound = crate::input::action::bind(action.clone());
             let typing = thread::spawn({
                 let action = action.clone();
                 move || {
@@ -2628,33 +2634,64 @@ mod typing_route_tests {
                     send("🙂\n🙂\n🙂\n🙂\n🙂\n🙂", false)
                 }
             });
-            thread::sleep(PART_SETTLE);
+            ended();
             action.abandon();
-            typing.join().unwrap()
+            // Nothing may go out from here on. The server reads what is already on
+            // its way between the two round trips. Not through the worker: it
+            // would answer only after the text has stopped.
+            control(Control::Wedge(false));
+            control(Control::Wedge(false));
+            let at_the_end = received();
+            let error = typing.join().unwrap().unwrap_err().to_string();
+            thread::sleep(PART_SETTLE * 3);
+            (error, at_the_end)
+        });
+        assert_eq!(events.len(), at_the_end, "{error}: {events:?}");
+        (error, events)
+    }
+
+    const CALL_OVER: &str =
+        "foreground_timeout: the call ran out of time, so no further input was sent";
+
+    #[test]
+    fn a_text_stops_when_its_tool_call_is_over() {
+        let (error, events) = typed_until(|| {
+            let start = Instant::now();
+            while received() == 0 {
+                assert!(start.elapsed() < WAIT, "no character arrived");
+                thread::sleep(Duration::from_millis(1));
+            }
         });
         // How far it got depends on timing; the rest of the message doesn't.
-        let error: String = result
-            .unwrap_err()
-            .to_string()
-            .chars()
-            .filter(|c| !c.is_ascii_digit())
-            .collect();
-        let over = "foreground_timeout: the call ran out of time, so no further input was sent";
         assert!(
-            [
-                format!("type_text stopped after  of  characters: {over}"),
-                format!(
-                    "type_text stopped after  of  characters, and the next  may have gone out: \
-                     {over}"
-                ),
-            ]
-            .contains(&error),
+            error.starts_with("type_text stopped after ") && error.ends_with(CALL_OVER),
             "{error}"
         );
-        assert!(
-            events.len() < [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1].iter().sum::<usize>(),
-            "{events:?}"
-        );
+        assert_eq!(events.first(), Some(&Emitted::Text("🙂".into())));
+    }
+
+    #[test]
+    fn a_text_says_how_far_it_got_whenever_its_tool_call_ends() {
+        for wait in (0..=160).step_by(20) {
+            let (error, events) = typed_until(|| thread::sleep(Duration::from_millis(wait)));
+            // A Return is a press and a release.
+            let arrived = events
+                .iter()
+                .filter(|event| !matches!(event, Emitted::Key(_, false)))
+                .count();
+            let report = format!("after {wait} ms: {error}: {events:?}");
+            if error == CALL_OVER {
+                // Said without a count, it means that nothing went out.
+                assert_eq!(arrived, 0, "{report}");
+                continue;
+            }
+            let done: usize = error
+                .strip_prefix("type_text stopped after ")
+                .and_then(|rest| rest.split(' ').next()?.parse().ok())
+                .expect(&report);
+            assert_eq!(done, arrived, "{report}");
+            assert!(arrived < 11, "{report}");
+        }
     }
 
     #[test]
